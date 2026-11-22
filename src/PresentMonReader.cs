@@ -31,8 +31,9 @@ internal sealed class PresentMonReader : IDisposable
                 UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardOutput = true, RedirectStandardError = true
             };
+            // FPS uses the game's Present calls, which do not require display tracking.
             foreach (var arg in new[] { "--process_id", pid.ToString(CultureInfo.InvariantCulture), "--output_stdout", "--v1_metrics", "--no_console_stats",
-                         "--no_track_input", "--no_track_gpu", "--terminate_on_proc_exit", "--session_name", sessionName })
+                         "--no_track_input", "--no_track_gpu", "--no_track_display", "--terminate_on_proc_exit", "--session_name", sessionName })
                 start.ArgumentList.Add(arg);
             process = Process.Start(start) ?? throw new IOException("Не удалось запустить PresentMon");
             readerTask = ReadAsync(process);
