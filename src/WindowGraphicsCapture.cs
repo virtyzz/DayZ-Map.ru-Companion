@@ -211,9 +211,10 @@ internal static class WindowGraphicsCapture
                 if (frame is null) { token.WaitHandle.WaitOne(25); continue; }
                 if (frame.ContentSize.Width != size.Width || frame.ContentSize.Height != size.Height
                     || GetFrameBounds(window.Handle) != frameBounds) throw Unavailable();
+                var utcNow = DateTimeOffset.UtcNow;
                 var now = TimeSpan.FromSeconds((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency);
-                var age = now - frame.SystemRelativeTime;
                 if (!IsFreshFrame(frame.SystemRelativeTime, TimeSpan.FromSeconds((double)started / Stopwatch.Frequency), now)) continue;
+                var measuredAt = utcNow - (now - frame.SystemRelativeTime);
                 var region = clientRegion ?? new Rectangle(Point.Empty, window.ClientBounds.Size);
                 var crop = GetSurfaceRegion(region, window.ClientBounds, frameBounds, new Size(size.Width, size.Height));
                 var bitmap = ReadPixels(device, context, frame.Surface, crop);
@@ -222,7 +223,7 @@ internal static class WindowGraphicsCapture
                     bitmap.Dispose();
                     throw Unavailable();
                 }
-                return new CapturedWindowImage(bitmap, window.ClientBounds, DateTimeOffset.UtcNow - age);
+                return new CapturedWindowImage(bitmap, window.ClientBounds, measuredAt);
             }
             throw new DayZCompanionException("Нет свежего изображения игры. Повторите попытку после возвращения в DayZ.");
         }

@@ -12,6 +12,7 @@ internal sealed class PlayerPositionMapBridge(Func<TreasureDestinationSession>? 
     private string? feedback;
     public event Action<PlayerPositionUpdate>? Delivered;
     public event Action<TreasureDestinationSession>? SessionChanged;
+    public event Action? PositionQueued;
 
     public void SetSession(TreasureDestinationSession value, long? claimedAt = null)
     {
@@ -101,6 +102,7 @@ internal sealed class PlayerPositionMapBridge(Func<TreasureDestinationSession>? 
             feedback = localDestination is null ? "Обновление позиции ожидает карту."
                 : settings.Visibility == "private" ? "Позиция обновлена на этом ПК." : "Позиция ожидает отправки.";
         }
+        PositionQueued?.Invoke();
     }
     private static PlayerPositionServerInfo? GetServerInfo(PerformanceSnapshot? snapshot)
     {

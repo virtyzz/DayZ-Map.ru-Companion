@@ -1,5 +1,6 @@
 using System.Net.Http;
 using System.Text.Json;
+using System.Threading.Channels;
 
 namespace CrosshairMarker;
 
@@ -11,6 +12,12 @@ internal sealed class CompanionPositionSync : IDisposable
     private readonly Func<PerformanceSnapshot> getServer;
     private readonly CancellationTokenSource shutdown = new();
     private readonly SemaphoreSlim publication = new(1, 1);
+    // A notification only wakes the worker. The bridge always holds the newest sample.
+    private readonly Channel<bool> publicationRequests = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
+    {
+        SingleReader = true,
+        FullMode = BoundedChannelFullMode.DropWrite
+    });
     private readonly Task worker;
     private readonly Task refresh;
     private CompanionSession? owner;
@@ -26,6 +33,9 @@ internal sealed class CompanionPositionSync : IDisposable
         this.account = account;
         this.bridge = bridge;
         this.getServer = getServer;
+        accountChangedAt = DateTimeOffset.UtcNow;
+        owner = account.Session;
+        bridge.PositionQueued += RequestPublication;
         var token = shutdown.Token;
         worker = Task.Run(() => RunAsync(token));
         refresh = Task.Run(() => RefreshProfilesAsync(token));
@@ -42,15 +52,23 @@ internal sealed class CompanionPositionSync : IDisposable
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
+    private void RequestPublication() => publicationRequests.Writer.TryWrite(true);
+
     private async Task RunAsync(CancellationToken token)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        // Check stream expiry, disconnects and heartbeats even when OCR produces no samples.
+        var maintenanceInterval = TimeSpan.FromSeconds(1);
+        using var timer = new System.Threading.Timer(_ => RequestPublication(), null, maintenanceInterval, maintenanceInterval);
         try
         {
-            while (await timer.WaitForNextTickAsync(token))
+            while (await publicationRequests.Reader.WaitToReadAsync(token))
             {
                 await publication.WaitAsync(token);
-                try { await TickAsync(token); }
+                try
+                {
+                    publicationRequests.Reader.TryRead(out _);
+                    await TickAsync(token);
+                }
                 catch (DayZCompanionException ex)
                 {
                     if (bridge.GetLatestPosition() is { } update) bridge.ReportCloudPosition(update, false, ex.Message);
@@ -89,7 +107,11 @@ internal sealed class CompanionPositionSync : IDisposable
         var server = getServer();
         var valid = update is not null && update.MeasuredAt >= accountChangedAt && IsCurrentMeasurement(update, now, server);
         if (stream is not null && (!valid || connection != server.ConnectionId || (lastSent is not null && !SameAudience(lastSent, update!))))
+        {
             await WithdrawAsync(token);
+            RequestPublication();
+            return;
+        }
         if (!valid || update is null || ReferenceEquals(update, rejected)) return;
 
         if (update.Visibility == "profiles" && update.ProfileIds is not { Length: > 0 })
@@ -193,7 +215,9 @@ internal sealed class CompanionPositionSync : IDisposable
 
     public void Dispose()
     {
+        bridge.PositionQueued -= RequestPublication;
         shutdown.Cancel();
+        publicationRequests.Writer.TryComplete();
         _ = Task.WhenAll(worker, refresh).ContinueWith(_ =>
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));

@@ -93,6 +93,7 @@ var tests = new (string Name, Action Run)[]
     ("Treasure OCR recognizes labeled coordinates", TreasureOcrRecognizesCoordinates),
     ("Treasure bridge sends coordinates", TreasureBridgeQueuesCoordinates),
     ("Player position OCR requires exactly X Y Z", PlayerPositionOcrIsStrict),
+    ("Player position HUD keeps the first frame of the newest reading and confirms stops", PlayerPositionHudKeepsFirstFrame),
     ("Player position bridge keeps one pending update", PlayerPositionBridgeUpserts),
     ("Player position display settings survive storage and normalize", PlayerPositionDisplaySettings),
     ("Player position display changes refresh an acknowledged marker", PlayerPositionDisplayUpdates)
@@ -545,8 +546,57 @@ static void PlayerPositionOcrIsStrict()
     True(valid.Position is not null, "three coordinates were not accepted");
     Equal(120, valid.Position!.Y, "height was not preserved");
     True(PlayerPositionCaptureService.Parse("8320 120 6896.", map).Position is not null, "trailing OCR punctuation was not accepted");
+    foreach (var text in new[] { "[3668 314 9001", "[3668 314 9001 _", "[ 3668 314 9001 ]" })
+    {
+        var position = PlayerPositionCaptureService.Parse(text, map).Position;
+        True(position is { X: 3668, Y: 314, Z: 9001 }, "HUD border artifacts invalidated a valid coordinate triple");
+    }
+    True(PlayerPositionCaptureService.Parse("[3668 314_ 9001 _", map).Position is null, "punctuation inside the coordinate triple was accepted");
+    True(PlayerPositionCaptureService.Parse("[3668 314 9001 42 _", map).Position is null, "four coordinates were accepted");
     True(PlayerPositionCaptureService.Parse("8320 6896", map).Position is null, "two coordinates were accepted");
-    True(PlayerPositionCaptureService.Parse("8320 120 20000", map).Position is null, "coordinates outside map were accepted");
+    True(PlayerPositionCaptureService.Parse("[8320 120 20000 _", map).Position is null, "coordinates outside map were accepted");
+}
+
+static void PlayerPositionHudKeepsFirstFrame()
+{
+    using var frames = new PlayerPositionHudFrames();
+    using var image = new System.Drawing.Bitmap(8, 4);
+    var start = DateTimeOffset.UnixEpoch;
+    var stationaryInterval = TimeSpan.FromSeconds(1);
+
+    void Observe(int milliseconds, DateTimeOffset? confirmAfter = null) =>
+        frames.Observe(new CapturedWindowImage(image, new System.Drawing.Rectangle(0, 0, 8, 4),
+            start.AddMilliseconds(milliseconds)), stationaryInterval, confirmAfter);
+
+    image.SetPixel(1, 1, System.Drawing.Color.White);
+    Observe(0);
+    using var first = frames.TakePending()!;
+    Equal(start, first.MeasuredAt, "initial frame was skipped");
+
+    image.SetPixel(0, 0, System.Drawing.Color.DarkGreen);
+    Observe(125);
+    True(frames.TakePending() is null, "a change in dark terrain triggered OCR");
+
+    image.SetPixel(2, 1, System.Drawing.Color.White);
+    Observe(375);
+    image.SetPixel(2, 1, System.Drawing.Color.Black);
+    image.SetPixel(3, 1, System.Drawing.Color.White);
+    Observe(750);
+    Observe(875);
+    Observe(1125);
+    using var moved = frames.TakePending()!;
+    Equal(start.AddMilliseconds(750), moved.MeasuredAt, "duplicates overwrote the first frame of the newest reading");
+    Equal(System.Drawing.Color.White.ToArgb(), moved.Image.GetPixel(3, 1).ToArgb(), "the pending frame lost the new digit");
+
+    Observe(1625);
+    True(frames.TakePending() is null, "stationary OCR ran before its interval");
+    Observe(1750);
+    using var stationary = frames.TakePending()!;
+    Equal(start.AddMilliseconds(1750), stationary.MeasuredAt, "stationary coordinates did not get a new capture time");
+
+    Observe(1875, stationary.MeasuredAt);
+    using var confirmation = frames.TakePending()!;
+    Equal(start.AddMilliseconds(1875), confirmation.MeasuredAt, "a jump did not get a fresh confirmation frame");
 }
 
 static void PlayerPositionBridgeUpserts()
@@ -554,11 +604,19 @@ static void PlayerPositionBridgeUpserts()
     var bridge = new PlayerPositionMapBridge();
     bridge.SetSession(new TreasureDestinationSession("12345678901234567890", DateTimeOffset.UtcNow, [new TreasureMapOption("cherno", "Chernarus", 15360, 15360)], [new TreasureProfileOption("cherno", "p1", "Main", true, "Me", "player", "#3498db")]));
     var settings = new PlayerPositionTrackingSettings { MapId = "cherno", ProfileId = "p1", TrackingId = "tracking", MarkerUid = "marker" };
+    bridge.SetTrackingEnabled(true);
+    var notifiedPositions = new List<int>();
+    bridge.PositionQueued += () => notifiedPositions.Add(bridge.GetLatestPosition()!.X);
     bridge.Queue(settings, new PlayerPosition(1, 2, 3, DateTimeOffset.UtcNow));
-    bridge.Queue(settings, new PlayerPosition(4, 5, 6, DateTimeOffset.UtcNow));
+    Equal(1d, bridge.GetLatestPosition()!.IntervalSeconds, "the one-second default was not preserved through normalization and delivery");
+    settings.IntervalSeconds = 0.5;
+    var restored = JsonSerializer.Deserialize<PlayerPositionTrackingSettings>(JsonSerializer.Serialize(settings))!;
+    bridge.Queue(restored, new PlayerPosition(4, 5, 6, DateTimeOffset.UtcNow));
+    True(notifiedPositions.SequenceEqual([1, 4]), "the sender was not notified after each new position became available");
     var update = bridge.GetPending("12345678901234567890");
     Equal(4, update!.X, "latest position did not replace pending update");
     Equal("marker", update.MarkerUid, "stable marker uid was not preserved");
+    Equal(0.5, update.IntervalSeconds, "the half-second interval was not preserved through storage and delivery");
 }
 
 static void PlayerPositionDisplaySettings()

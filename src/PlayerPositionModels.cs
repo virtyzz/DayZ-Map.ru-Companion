@@ -4,6 +4,8 @@ namespace CrosshairMarker;
 
 internal sealed class PlayerPositionTrackingSettings
 {
+    public const double DefaultIntervalSeconds = 1;
+
     public bool Enabled { get; set; }
     public bool Paused { get; set; }
     public string MapId { get; set; } = "";
@@ -24,7 +26,7 @@ internal sealed class PlayerPositionTrackingSettings
     public bool ShowLabel { get; set; } = true;
     public string LabelContent { get; set; } = "name";
     public int MarkerSize { get; set; } = 32;
-    public int IntervalSeconds { get; set; } = 5;
+    public double IntervalSeconds { get; set; } = DefaultIntervalSeconds;
     public double X { get; set; }
     public double Y { get; set; }
     public double Width { get; set; }
@@ -53,7 +55,9 @@ internal sealed class PlayerPositionTrackingSettings
                 ProfileIdsByMap[MapId] = [.. ProfileIds];
             ProfileIds = ProfileIdsByMap.TryGetValue(MapId, out var saved) ? NormalizeProfileIds(saved ?? []) : [];
         }
-        IntervalSeconds = Math.Clamp(IntervalSeconds, 2, 300);
+        IntervalSeconds = double.IsFinite(IntervalSeconds)
+            ? Math.Round(Math.Clamp(IntervalSeconds, 0.5, 300) * 2, MidpointRounding.AwayFromZero) / 2
+            : DefaultIntervalSeconds;
         CenteringZoom = Math.Clamp(CenteringZoom, 2, 12);
         MarkerSize = Math.Clamp(MarkerSize, 16, 48);
         // Migrate saved manual-map and coordinate-label preferences to the fixed behavior.
@@ -161,5 +165,5 @@ internal sealed record PlayerPositionOcrResult(string RawText, PlayerPosition? P
 internal sealed record PlayerPositionDiagnostics(DateTimeOffset CapturedAt, string RawText, string Message, bool Recognized, string SourceImagePath, string ProcessedImagePath);
 internal sealed record PlayerPositionUpdate(string SessionId, string MapId, string ProfileId, string TrackingId, string MarkerUid, TreasureMarkerTemplate Template, int X, int Y, int Z, DateTimeOffset MeasuredAt,
     bool CenterOnPlayer = false, bool KeepZoom = true, int CenteringZoom = 8, bool ShowLabel = true, int MarkerSize = 32, string LabelContent = "name",
-    string Visibility = "private", string[]? ProfileIds = null, int IntervalSeconds = 5, bool AutoSelectMap = true,
+    string Visibility = "private", string[]? ProfileIds = null, double IntervalSeconds = PlayerPositionTrackingSettings.DefaultIntervalSeconds, bool AutoSelectMap = true,
     PlayerPositionServerInfo? Server = null, Guid? ConnectionId = null);

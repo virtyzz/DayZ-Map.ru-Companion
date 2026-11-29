@@ -15,7 +15,6 @@
       return;
     }
 
-    const map = overviewMap.map;
     const position = overviewMap.gameToLeafletCoords(update.X, update.Z);
     // Keep the embedded indicator independent of the website's browser bridge.
     if (!positionMarker) {
@@ -24,13 +23,11 @@
       positionMarker.playerPositionOwner = overviewMap;
     }
     const { Name, Color, Type } = update.Template;
-    positionMarker.showPlayerPositionMarker(position, update.X, update.Z, update.Y, Name, Color, Type,
-      { markerSize: update.MarkerSize });
-    if (update.CenterOnPlayer) {
-      const zoom = update.KeepZoom || !Number.isFinite(update.CenteringZoom) ? map.getZoom()
-        : Math.max(map.getMinZoom(), Math.min(map.getMaxZoom(), update.CenteringZoom));
-      map.setView(position, zoom, { animate: false });
-    }
+    positionMarker.showPlayerPositionMarker(position, update.X, update.Z, update.Y, Name, Color, Type, {
+      markerSize: update.MarkerSize, serverInfo: update.Server, centerOnPlayer: update.CenterOnPlayer,
+      keepZoom: update.KeepZoom, centeringZoom: update.CenteringZoom,
+      intervalSeconds: update.IntervalSeconds, measuredAt: update.MeasuredAt
+    });
   }
 
   window.DayZCompanionOverviewPosition = position => {

@@ -19,6 +19,8 @@ internal static class PlayerPositionSharingTests
         var different = corrected with { X = 2000, Z = 8200 };
         Check(PlayerPositionTrackingController.ResolveConfirmation(previous, jump, corrected) == corrected, "A corrected OCR reading was discarded");
         Check(PlayerPositionTrackingController.ResolveConfirmation(previous, jump, confirmed) == confirmed, "A confirmed relocation was discarded");
+        Check(PlayerPositionTrackingController.ResolveConfirmation(previous, jump, jump with { MeasuredAt = corrected.MeasuredAt }) == jump,
+            "A repeated reading moved the timestamp of the first confirmed jump");
         Check(PlayerPositionTrackingController.ResolveConfirmation(previous, jump, different) is null, "Conflicting readings confirmed a relocation");
         Check(PlayerPositionTrackingController.ResolveConfirmation(previous, jump, jump) is null, "The same frame confirmed a relocation");
         Check(PlayerPositionTrackingController.ResolveConfirmation(previous, jump, confirmed with { MeasuredAt = jump.MeasuredAt.AddSeconds(6) }) is null,

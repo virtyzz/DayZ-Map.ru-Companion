@@ -568,7 +568,7 @@ internal sealed class EditorForm : Form
         var payload = position is null ? null : new
         {
             position.MapId, position.X, position.Y, position.Z, position.Template,
-            position.MarkerSize, position.CenterOnPlayer, position.KeepZoom, position.CenteringZoom
+            position.MarkerSize, position.CenterOnPlayer, position.KeepZoom, position.CenteringZoom, position.IntervalSeconds, position.MeasuredAt, position.Server
         };
         var json = JsonSerializer.Serialize(payload, JsonOptions);
         displayedSessionPosition = position;
@@ -3070,7 +3070,7 @@ function renderPlayerPosition() {
       <label class="compact-row">Фигура индикатора <select data-position-shape>${shapeOptions}</select></label>
       <label class="compact-row">Размер маркера, пикселей <input class="number" data-position-size type="number" min="16" max="48" step="1" value="${s.MarkerSize ?? 32}"></label>
     </div>
-    <div class="field"><label class="compact-row">Интервал обновления, секунд <input class="number" data-position-interval type="number" min="2" max="300" value="${s.IntervalSeconds || 5}"></label></div>`)}
+    <div class="field"><label class="compact-row">Интервал подтверждения на месте, секунд <input class="number" data-position-interval type="number" min="0.5" max="300" step="0.5" value="${s.IntervalSeconds || 1}"></label></div>`)}
     ${settingsDetails("position-diagnostics", "Диагностика", `
       ${renderOcrStatus()}
       <div class="field">
@@ -3704,7 +3704,7 @@ function bindEditorEvents() {
     ShowLabel: true,
     LabelContent: "name",
     MarkerSize: Math.max(16, Math.min(48, Math.round(Number(document.querySelector("[data-position-size]")?.value || 32)))),
-    IntervalSeconds: Number(document.querySelector("[data-position-interval]")?.value || 5)
+    IntervalSeconds: Math.max(0.5, Math.min(300, Math.round(Number(document.querySelector("[data-position-interval]")?.value || 1) * 2) / 2))
     });
   };
   const savePlayerPositionSettings = (refreshEditor = false, selectionChanged = false) => {

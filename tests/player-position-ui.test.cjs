@@ -107,20 +107,20 @@ assert.equal(chosen.AutoSelectMap, true);
 assert.equal(chosen.ShowLabel, true);
 assert.equal(chosen.LabelContent, 'name');
 
-const views = [];
 const markers = [];
+const markerSettings = [];
 const nodes = () => ({
     classList: { add() {} }, append() {}, setAttribute() {}, after() {}, replaceChildren() {}, querySelector() { return null; }
 });
 const listeners = {};
 const overviewWindow = {
     dayzMap: {
-        map: {
-            getZoom: () => 7, getMinZoom: () => 3, getMaxZoom: () => 10, getContainer: nodes,
-            setView(position, zoom) { views.push({ position, zoom }); }
-        },
+        map: { getContainer: nodes, getZoom: () => 7 },
         gameToLeafletCoords: (x, z) => [z, x],
-        showPlayerPositionMarker(position) { markers.push(position); },
+        showPlayerPositionMarker(position, x, z, y, name, color, shape, options) {
+            markers.push(position);
+            markerSettings.push(options);
+        },
         clearPlayerPositionMarker() { markers.push(null); }
     }
 };
@@ -134,17 +134,25 @@ vm.runInNewContext(embeddedMap, {
 });
 const sample = {
     MapId: 'deerisle', X: 4000, Y: 20, Z: 6500, Template: { Name: 'Я', Color: '#3498db', Type: 'triangle' },
-    MarkerSize: 32, CenterOnPlayer: true, KeepZoom: true, CenteringZoom: 12
+    MarkerSize: 32, CenterOnPlayer: true, KeepZoom: true, CenteringZoom: 12, IntervalSeconds: 0.5,
+    MeasuredAt: '2026-11-29T00:00:00Z',
+    Server: { Address: '192.0.2.1:2302' }
 };
 overviewWindow.DayZCompanionOverviewPosition(sample);
-assert.equal(views.length, 0);
+assert.equal(markers.length, 0);
 listeners.DOMContentLoaded();
-assert.deepEqual(views[0], { position: [6500, 4000], zoom: 7 });
+assert.deepEqual(markers[0], [6500, 4000]);
+assert.equal(markerSettings[0].centerOnPlayer, true);
+assert.equal(markerSettings[0].keepZoom, true);
+assert.equal(markerSettings[0].intervalSeconds, 0.5);
+assert.equal(markerSettings[0].measuredAt, sample.MeasuredAt);
+assert.equal(markerSettings[0].serverInfo.Address, '192.0.2.1:2302');
 overviewWindow.DayZCompanionOverviewPosition({ ...sample, KeepZoom: false });
-assert.deepEqual(views[1], { position: [6500, 4000], zoom: 10 });
+assert.equal(markerSettings[1].keepZoom, false);
+assert.equal(markerSettings[1].centeringZoom, 12);
 overviewWindow.DayZCompanionOverviewPosition({ ...sample, X: 4100, CenterOnPlayer: false });
 assert.deepEqual(markers.at(-1), [6500, 4100]);
-assert.equal(views.length, 2);
+assert.equal(markerSettings.at(-1).centerOnPlayer, false);
 overviewWindow.DayZCompanionOverviewPosition({ ...sample, MapId: 'cherno' });
 assert.equal(markers.at(-1), null);
 overviewWindow.DayZCompanionOverviewPosition(sample);
