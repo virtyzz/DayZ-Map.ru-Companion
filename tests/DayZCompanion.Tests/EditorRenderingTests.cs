@@ -89,6 +89,13 @@ internal static class EditorRenderingTests
                     config.CurrentProfile.CrosshairShape = CrosshairShape.Arcs;
                     config.CurrentProfile.DotShape = DotShape.Diamond;
                     var settings = new DayZCompanionSettings(); settings.Normalize();
+                    var battlePassSettings = new BattlePassSettings { SharedPageCount = 3 };
+                    battlePassSettings.WeeklyScan.PageCount = 4;
+                    battlePassSettings.SeasonalScan.Pages[1] = new() { UseSection = false };
+                    battlePassSettings.SeasonalScan.Pages[2] = new() { UseSection = false };
+                    battlePassSettings.Normalize();
+                    battlePassSettings.OwnPageLayout(new(BattlePassSection.Seasonal, 1))!.Tasks!.RemoveAt(4);
+                    battlePassSettings.OwnPageLayout(new(BattlePassSection.Seasonal, 2))!.Tasks!.RemoveRange(2, 3);
                     var destination = new TreasureDestinationSession(new string('a', 32), DateTimeOffset.UtcNow.AddMinutes(5),
                         [new("cherno", "Chernarus", 15360, 15360)], [new("cherno", "profile", "Fixture profile", true, "", "default", "#3498db")]);
                     const string testPreview = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
@@ -114,11 +121,10 @@ internal static class EditorRenderingTests
                         settings.PlayerPositionTracking.MapId = connected ? "cherno" : "";
                         var payload = new
                         {
-                            config, microsoftStore = false, openTab = connected ? "player-position" : null,
+                            config, openTab = connected ? "player-position" : null,
                             dayZ = new { settings, status = new DayZCompanionStatus("Fixture", null, null, false, null, [], "", false, "", []) },
                             performance = new PerformanceSnapshot(), performanceDefaults = new PerformanceSettings(),
-                            ocr = new OcrStatus(false, "Fixture OCR status"),
-                            battlePass = new { settings = new BattlePassSettings(), snapshot = new BattlePassSnapshot(), manualTasks = Array.Empty<object>() },
+                            battlePass = new { settings = battlePassSettings, snapshot = new BattlePassSnapshot(), manualTasks = Array.Empty<object>() },
                             treasures = new { captures = connected ? new[]
                             {
                                 new { Id = "first", X = 1100, Z = 2200, Status = "Recognized", CapturedAt = DateTimeOffset.UtcNow, RawText = "Первый снимок", preview = testPreview },
@@ -139,8 +145,52 @@ internal static class EditorRenderingTests
                                 const editor = document.getElementById('editor');
                                 const heading = editor.querySelector('h1, h2')?.textContent;
                                 if (!heading || editor.dataset.page !== tab) throw new Error('Empty editor tab: ' + tab);
+                                if (editor.querySelector('[data-command="installOcr"], [data-command="refreshOcr"]'))
+                                    throw new Error('Bundled OCR displayed manual setup controls on ' + tab);
                                 result.push({ tab, heading });
                             }
+                            window.DayZMapCompanion.openTab('tasks');
+                            const battlePassPageCount = section => document.querySelector(`[data-bp-scan-row="${section}"] select`)?.options.length ?? 1;
+                            if (battlePassPageCount('Daily') !== 3 || battlePassPageCount('Weekly') !== 4 || battlePassPageCount('Seasonal') !== 3)
+                                throw new Error('Configured page counts did not reach the scan controls');
+                            const seasonalMode = document.querySelector('[data-bp-sharing="SeasonalScan"]');
+                            seasonalMode.value = 'own';
+                            seasonalMode.dispatchEvent(new Event('change'));
+                            const seasonalCount = document.querySelector('[data-bp-page-count="SeasonalScan.PageCount"]');
+                            seasonalCount.value = '2';
+                            seasonalCount.dispatchEvent(new Event('change'));
+                            if (battlePassPageCount('Seasonal') !== 2 || battlePassPageCount('Daily') !== 3
+                                || !document.querySelector('[data-command="calibrateBattlePassZones:Seasonal"]'))
+                                throw new Error('Separate seasonal settings were not independent');
+                            const seasonalPagePanel = () => document.querySelector('[data-bp-page-settings="Seasonal"]');
+                            let seasonalPage = seasonalPagePanel().querySelector('[data-bp-settings-page]');
+                            seasonalPage.value = '1';
+                            seasonalPage.dispatchEvent(new Event('change'));
+                            if (!seasonalPagePanel().textContent.includes('Заданий на странице · 4') ||
+                                !seasonalPagePanel().querySelector('[data-command="calibrateBattlePassZones:Seasonal:1"]'))
+                                throw new Error('The first seasonal page did not offer its four-task layout');
+                            seasonalPage = seasonalPagePanel().querySelector('[data-bp-settings-page]');
+                            seasonalPage.value = '2';
+                            seasonalPage.dispatchEvent(new Event('change'));
+                            if (!seasonalPagePanel().textContent.includes('Заданий на странице · 2') ||
+                                !seasonalPagePanel().querySelector('[data-command="calibrateBattlePassZones:Seasonal:2"]'))
+                                throw new Error('The second seasonal page did not offer its two-task layout');
+                            let pageMode = seasonalPagePanel().querySelector('[data-bp-page-sharing]');
+                            pageMode.value = 'section';
+                            pageMode.dispatchEvent(new Event('change'));
+                            if (!seasonalPagePanel().textContent.includes('Заданий на странице · 5') ||
+                                seasonalPagePanel().querySelector('[data-command]'))
+                                throw new Error('The second seasonal page did not inherit the tab layout');
+                            pageMode = seasonalPagePanel().querySelector('[data-bp-page-sharing]');
+                            pageMode.value = 'own';
+                            pageMode.dispatchEvent(new Event('change'));
+                            if (!seasonalPagePanel().textContent.includes('Заданий на странице · 2'))
+                                throw new Error('Switching back lost the separate page layout');
+                            document.querySelector('[data-bp-share-all]').click();
+                            if (battlePassPageCount('Daily') !== 3 || battlePassPageCount('Weekly') !== 3 || battlePassPageCount('Seasonal') !== 3)
+                                throw new Error('Shared settings were not applied to all three tabs');
+                            if (!seasonalPagePanel().textContent.includes('Заданий на странице · 5'))
+                                throw new Error('Applying shared settings left a page override active');
                             window.DayZMapCompanion.openTab('account');
                             if (!document.querySelector('form[data-account-email] input[type="email"]')
                                 || !document.querySelector('[data-account-action="discord"]'))

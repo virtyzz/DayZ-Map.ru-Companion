@@ -9,8 +9,8 @@ const renderer = source.slice(source.indexOf('function renderUpdates()'), source
 const context = vm.createContext({ state: {}, escapeHtml: s => String(s).replaceAll('<', '&lt;'), renderMarkdown: s => s,
     field: (label, options) => `<section>${label}${options.input}</section>` });
 vm.runInContext(renderer, context);
-const render = (info, operation = {}, store = false) => {
-    context.state = { microsoftStore: store, update: info, updateProgress: operation };
+const render = (info, operation = {}) => {
+    context.state = { update: info, updateProgress: operation };
     return vm.runInContext('renderUpdates()', context);
 };
 const info = { CanInstall: true, IsUpdateAvailable: true, InstallerUrl: 'https://example.com/installer.exe', CurrentVersion: '1', LatestVersion: '2' };
@@ -31,7 +31,4 @@ assert.match(html, /<progress[^>]*max="100"\s*>/);
 assert.doesNotMatch(html, /data-command="cancelUpdate"/);
 html = render(info, { IsBusy: false, Message: 'Ошибка <network>' });
 assert.match(html, /Ошибка &lt;network>/);
-html = render(info, {}, true);
-assert.match(html, /Microsoft Store/);
-assert.doesNotMatch(html, /data-command="installUpdate"/);
-console.log('PASS update UI: primary update, installer fallback, progress, cancellation, errors and Store');
+console.log('PASS update UI: primary update, installer fallback, progress, cancellation and errors');

@@ -17,6 +17,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
     private readonly BattlePassOverlayForm battlePassOverlay;
     private readonly GlobalMouseClickInterceptor battlePassClickInterceptor;
     private BattlePassSettings battlePassSettings;
+    private bool battlePassScanInProgress;
     private EditorForm? editor;
     private readonly TreasureCaptureStore treasureStore;
     private readonly TreasureCaptureService treasureCaptureService;
@@ -40,7 +41,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         store = new ConfigStore();
         updateService = new UpdateService();
         config = store.Load();
-        if (!AppDistribution.IsMicrosoftStore) StartupManager.SetEnabled(config.StartWithWindows);
+        StartupManager.SetEnabled(config.StartWithWindows);
         overlay = new OverlayForm();
         overlay.ApplyProfile(config.CurrentProfile);
         overlay.ApplySettings(config);
@@ -219,13 +220,16 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
 
     private async void ScanBattlePass(BattlePassPage? requestedPage = null, bool hideEditor = false)
     {
+        var page = requestedPage ?? battlePassSettings.CapturePage;
+        if (battlePassScanInProgress || !battlePassSettings.ContainsPage(page)) return;
+        battlePassScanInProgress = true;
         var editorWasVisible = hideEditor && editor is { Visible: true };
         if (editorWasVisible) editor?.Hide();
         battlePassOverlay.SuspendVisibility();
         try
         {
             await Task.Delay(editorWasVisible ? 350 : 120);
-            var result = await battlePassTracker.ScanAsync(requestedPage ?? battlePassSettings.CapturePage, battlePassSettings);
+            var result = await battlePassTracker.ScanAsync(page, battlePassSettings);
             ApplyBattlePassOverlay();
             if (!result.Success)
             {
@@ -239,6 +243,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         }
         finally
         {
+            battlePassScanInProgress = false;
             battlePassOverlay.ResumeVisibility();
             if (editorWasVisible && editor is { IsDisposed: false })
             {
@@ -268,13 +273,30 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
 
     private void HandleBattlePassCommand(string command)
     {
+        const string scanPrefix = "scanBattlePass:";
+        const string calibratePrefix = "calibrateBattlePassZones:";
+        if (command.StartsWith(scanPrefix, StringComparison.Ordinal))
+        {
+            if (BattlePassPage.TryParse(command[scanPrefix.Length..], out var page)) ScanBattlePass(page, hideEditor: true);
+            return;
+        }
+        if (command.StartsWith(calibratePrefix, StringComparison.Ordinal))
+        {
+            var target = command[calibratePrefix.Length..];
+            if (target.Contains(':'))
+            {
+                if (BattlePassPage.TryParse(target, out var page) && battlePassSettings.ContainsPage(page) &&
+                    battlePassSettings.OwnPageLayout(page) is not null)
+                    CalibrateBattlePassZones(page: page);
+            }
+            else if (Enum.TryParse<BattlePassSection>(target, out var section) &&
+                Enum.IsDefined(section) && !battlePassSettings.SectionSettings(section).UseShared)
+                CalibrateBattlePassZones(section);
+            return;
+        }
         switch (command)
         {
             case "scanBattlePass": ScanBattlePass(); break;
-            case "scanBattlePassDaily": ScanBattlePass(BattlePassPage.Daily, hideEditor: true); break;
-            case "scanBattlePassWeeklyPage1": ScanBattlePass(BattlePassPage.WeeklyPage1, hideEditor: true); break;
-            case "scanBattlePassWeeklyPage2": ScanBattlePass(BattlePassPage.WeeklyPage2, hideEditor: true); break;
-            case "scanBattlePassSeasonal": ScanBattlePass(BattlePassPage.Seasonal, hideEditor: true); break;
             case "editBattlePassTasks": OpenBattlePassTasks(); break;
             case "clearBattlePass": ClearBattlePass(); break;
             case "showBattlePassDebug": OpenBattlePassDebugScreenshot(); break;
@@ -290,13 +312,16 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         SaveBattlePassSettings(battlePassSettings);
     }
 
-    private void CalibrateBattlePassZones()
+    private async void CalibrateBattlePassZones(BattlePassSection? section = null, BattlePassPage? page = null)
     {
+        var editorWasVisible = editor is { Visible: true };
+        if (editorWasVisible) editor?.Hide();
         battlePassOverlay.SuspendVisibility();
         try
         {
+            await Task.Delay(editorWasVisible ? 350 : 120);
             using var screenshot = battlePassTracker.CaptureCalibrationImage(battlePassSettings);
-            using var form = new BattlePassCalibrationForm((Bitmap)screenshot.Clone(), battlePassSettings);
+            using var form = new BattlePassCalibrationForm((Bitmap)screenshot.Clone(), battlePassSettings, section, page);
             form.Saved += SaveBattlePassSettings;
             form.ShowDialog();
         }
@@ -308,6 +333,11 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         finally
         {
             battlePassOverlay.ResumeVisibility();
+            if (editorWasVisible && editor is { IsDisposed: false })
+            {
+                editor.Show();
+                editor.Activate();
+            }
         }
     }
 
@@ -488,7 +518,6 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
 
     private async Task CheckForUpdateAsync()
     {
-        if (AppDistribution.IsMicrosoftStore) return;
         if (updateCheckInProgress) return;
         updateCheckInProgress = true;
         try
@@ -519,7 +548,6 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
 
     private async Task InstallUpdateAsync()
     {
-        if (AppDistribution.IsMicrosoftStore) { AppDistribution.OpenStore(); return; }
         if (updateCancellation is not null) return;
         using var cancellation = new CancellationTokenSource();
         updateCancellation = cancellation;

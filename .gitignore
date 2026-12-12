@@ -4,12 +4,6 @@ obj/
 _build_check/
 artifacts/
 tests/DayZCompanion.Tests/build-check-tests/
-*.msix
-*.msixbundle
-*.msixupload
-*.appx
-*.appxbundle
-*.appxupload
 
 # Local signing material (including development certificates)
 *.pfx

@@ -14,7 +14,6 @@ internal sealed class PlayerPositionCaptureService : IDisposable
     public void SetTrackingEnabled(bool enabled) { tracking = enabled; if (!enabled) capture.Stop(); }
     public void Dispose() => capture.Dispose();
     private static readonly Regex StrictPosition = new(@"^\s*(?:x\s*[:=]?\s*)?(?<x>\d{1,6})\s+\s*(?:y\s*[:=]?\s*)?(?<y>\d{1,6})\s+\s*(?:z\s*[:=]?\s*)?(?<z>\d{1,6})\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private string? tesseractExecutable;
     private readonly object diagnosticsSync = new();
     private readonly string diagnosticsDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DayZMarkerCompanion", "player-position-diagnostics");
     private PlayerPositionDiagnostics? diagnostics;
@@ -53,14 +52,12 @@ internal sealed class PlayerPositionCaptureService : IDisposable
         using (frame)
         {
             token.ThrowIfCancellationRequested();
-            var executable = GetTesseractExecutable();
-            if (string.IsNullOrWhiteSpace(executable)) return new("", null, "Tesseract с языками rus и eng не найден.");
-            var result = await RecognizeAsync(executable, frame, map, token, saveDiagnostics);
+            var result = await RecognizeAsync(frame, map, token, saveDiagnostics);
             return result.Position is null ? result : result with { Position = result.Position with { MeasuredAt = frame.MeasuredAt } };
         }
     }
 
-    private async Task<PlayerPositionOcrResult> RecognizeAsync(string executable, CapturedWindowImage frame, TreasureMapOption? map, CancellationToken cancellationToken, bool saveDiagnostics)
+    private async Task<PlayerPositionOcrResult> RecognizeAsync(CapturedWindowImage frame, TreasureMapOption? map, CancellationToken cancellationToken, bool saveDiagnostics)
     {
         var image = frame.Image;
         var temporary = Path.Combine(Path.GetTempPath(), "dayz-position-" + Guid.NewGuid().ToString("N") + ".png");
@@ -69,17 +66,27 @@ internal sealed class PlayerPositionCaptureService : IDisposable
         {
             using var prepared = PrepareHighContrast(image);
             prepared.Save(temporary, ImageFormat.Png);
-            var raw = await TesseractOcr.RunAsync(executable, temporary, cancellationToken);
+            var raw = await TesseractOcr.RunAsync(temporary, cancellationToken) ?? "";
             var result = Parse(raw, map);
+            if (result.Position is not null)
+            {
+                SaveDiagnosticsIfNeeded(frame, prepared, result, saveDiagnostics);
+                return result;
+            }
+
+            // The HUD is a single line. Raw-line segmentation can recover digits
+            // that block segmentation misreads, such as a 7 reported as '/'.
+            var rawLine = await TesseractOcr.RunAsync(temporary, cancellationToken, segmentation: 13) ?? "";
+            result = Parse(rawLine, map);
             if (result.Position is null)
             {
                 using var fallback = PrepareFallback(image);
                 fallback.Save(fallbackTemporary, ImageFormat.Png);
-                var fallbackRaw = await TesseractOcr.RunAsync(executable, fallbackTemporary, cancellationToken);
+                var fallbackRaw = await TesseractOcr.RunAsync(fallbackTemporary, cancellationToken) ?? "";
                 var fallbackResult = Parse(fallbackRaw, map);
                 result = fallbackResult.Position is not null
                     ? fallbackResult
-                    : new PlayerPositionOcrResult($"contrast: {raw.Trim()} | fallback: {fallbackRaw.Trim()}", null, fallbackResult.Message);
+                    : new PlayerPositionOcrResult($"contrast: {raw.Trim()} | raw line: {rawLine.Trim()} | fallback: {fallbackRaw.Trim()}", null, fallbackResult.Message);
             }
             SaveDiagnosticsIfNeeded(frame, prepared, result, saveDiagnostics);
             return result;
@@ -89,14 +96,6 @@ internal sealed class PlayerPositionCaptureService : IDisposable
             if (File.Exists(temporary)) File.Delete(temporary);
             if (File.Exists(fallbackTemporary)) File.Delete(fallbackTemporary);
         }
-    }
-
-    private string? GetTesseractExecutable()
-    {
-        if (!string.IsNullOrWhiteSpace(tesseractExecutable)) return tesseractExecutable;
-        var status = TesseractOcr.Detect();
-        if (status.Ready) tesseractExecutable = status.ExecutablePath;
-        return tesseractExecutable;
     }
 
     internal static PlayerPositionOcrResult Parse(string rawText, TreasureMapOption? map)

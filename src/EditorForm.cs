@@ -48,9 +48,6 @@ internal sealed class EditorForm : Form
     private DayZCompanionSettings dayZSettings;
     private DayZCompanionStatus dayZStatus;
     private PerformanceSnapshot performanceSnapshot = new();
-    private OcrStatus? ocrStatus;
-    private readonly System.Windows.Forms.Timer ocrInstallPollTimer = new() { Interval = 5000 };
-    private int ocrInstallPollAttempts;
     private Size previewSize = new(720, 420);
     private BattlePassSettings battlePassSettings;
     private BattlePassSnapshot battlePassSnapshot;
@@ -98,7 +95,6 @@ internal sealed class EditorForm : Form
         this.dayZSettings = dayZSettings;
         this.dayZSettings.Normalize();
         this.dayZStatus = dayZStatus;
-        ocrInstallPollTimer.Tick += async (_, _) => await RefreshOcrAfterInstallAsync();
         this.battlePassSettings = battlePassSettings.Clone();
         this.battlePassSnapshot = battlePassSnapshot;
 
@@ -134,8 +130,6 @@ internal sealed class EditorForm : Form
             updateService.ProgressChanged -= OnUpdateProgressChanged;
             dayZStatusTimer.Stop();
             dayZStatusTimer.Dispose();
-            ocrInstallPollTimer.Stop();
-            ocrInstallPollTimer.Dispose();
             var savedBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
             EditorBoundsChanged?.Invoke(EditorWindowBounds.FromRectangle(savedBounds));
             MonitorChanged?.Invoke(Screen.FromRectangle(savedBounds).DeviceName);
@@ -638,6 +632,12 @@ internal sealed class EditorForm : Form
 
     private async Task HandleCommandAsync(string? name)
     {
+        if (name?.StartsWith("scanBattlePass:", StringComparison.Ordinal) == true ||
+            name?.StartsWith("calibrateBattlePassZones:", StringComparison.Ordinal) == true)
+        {
+            BattlePassCommandRequested?.Invoke(name);
+            return;
+        }
         switch (name)
         {
             case "importImage":
@@ -647,7 +647,6 @@ internal sealed class EditorForm : Form
                 await SendStateAsync();
                 break;
             case "checkUpdate":
-                if (AppDistribution.IsMicrosoftStore) { AppDistribution.OpenStore(); break; }
                 await RefreshUpdateInfoAsync(true);
                 break;
             case "downloadUpdate":
@@ -707,10 +706,6 @@ internal sealed class EditorForm : Form
                 OpenFileLocation(AppRuntimeLog.FilePath);
                 break;
             case "scanBattlePass":
-            case "scanBattlePassDaily":
-            case "scanBattlePassWeeklyPage1":
-            case "scanBattlePassWeeklyPage2":
-            case "scanBattlePassSeasonal":
             case "editBattlePassTasks":
             case "clearBattlePass":
             case "showBattlePassDebug":
@@ -718,17 +713,6 @@ internal sealed class EditorForm : Form
             case "calibrateBattlePassZones":
             case "resetBattlePassOverlayBounds":
                 if (name is not null) BattlePassCommandRequested?.Invoke(name);
-                break;
-            case "installOcr":
-                TesseractOcr.Install();
-                ocrInstallPollAttempts = 0;
-                ocrInstallPollTimer.Start();
-                ocrStatus = TesseractOcr.Detect();
-                await SendStateAsync();
-                break;
-            case "refreshOcr":
-                ocrStatus = TesseractOcr.Detect();
-                await SendStateAsync();
                 break;
             case "captureTreasure":
                 await CaptureTreasureAsync();
@@ -1167,7 +1151,6 @@ internal sealed class EditorForm : Form
         pendingTab = null;
         var payload = new
         {
-            microsoftStore = AppDistribution.IsMicrosoftStore,
             config,
             openTab,
             update = updateInfo,
@@ -1176,8 +1159,19 @@ internal sealed class EditorForm : Form
             performance = performanceSnapshot,
             markerImportBlockReason = GetSessionMarkerImportBlockReason(performanceSnapshot, dayZStatus.DayZRunning || performanceSnapshot.Running),
             performanceDefaults = new PerformanceSettings(),
-            ocr = ocrStatus ??= TesseractOcr.Detect(),
-            battlePass = new { settings = battlePassSettings, snapshot = battlePassSnapshot, manualTasks = battlePassStore.LoadManualTasks(), ocr = ocrStatus },
+            battlePass = new
+            {
+                settings = battlePassSettings,
+                maxPages = BattlePassPage.MaxPages,
+                snapshot = new
+                {
+                    battlePassSnapshot.UpdatedAt,
+                    Tasks = battlePassSnapshot.Tasks.Where(battlePassSettings.ContainsTask)
+                        .OrderBy(task => task.Page.Section).ThenBy(task => task.Page.Number).ThenBy(task => task.Slot)
+                        .Select(task => new { task.Title, task.Completed, task.ProgressText, task.PageName })
+                },
+                manualTasks = battlePassStore.LoadManualTasks()
+            },
             account = new { user = account?.User, busy = accountActionName, emailCodeRequested = emailChallenge is not null, feedback = accountFeedback ?? account?.ConnectionError, connectionError = account?.ConnectionError },
             treasures = new { captures = PrepareTreasureCapturesForView(), destination = account is null ? treasureMapBridge.GetSession() : account.Session is { } signedIn ? account.GetDestinations(signedIn.User.Id, includeOfflineMaps: true) : null, selecting = treasureCaptureInProgress, processing = treasureOcrWorkerRunning, sending = treasureSending, creatingProfile = treasureProfileCreating, queued = treasureOcrQueue.Count, feedback = account is null ? treasureMapBridge.GetDeliveryFeedback() ?? treasureFeedback : treasureFeedback },
             playerPosition = new { settings = dayZSettings.PlayerPositionTracking, destination = playerPositionMapBridge.GetSession(), feedback = playerPositionMapBridge.GetFeedback(), diagnostics = playerPositionCaptureService.GetDiagnostics() },
@@ -1195,20 +1189,8 @@ internal sealed class EditorForm : Form
         await UpdateSessionMapPositionAsync();
     }
 
-    private async Task RefreshOcrAfterInstallAsync()
-    {
-        ocrInstallPollAttempts++;
-        ocrStatus = TesseractOcr.Detect();
-        if (ocrStatus.Ready || ocrInstallPollAttempts >= 24)
-        {
-            ocrInstallPollTimer.Stop();
-        }
-        await SendStateAsync();
-    }
-
     private async Task RefreshUpdateInfoAsync(bool forceRefresh)
     {
-        if (AppDistribution.IsMicrosoftStore) { await SendStateAsync(); return; }
         updateInfo = await updateService.GetLatestAsync(forceRefresh);
         await SendStateAsync();
     }
@@ -1692,22 +1674,6 @@ input[type="color"] {
   max-width: 100%;
   padding-inline: 16px;
   overflow-wrap: anywhere;
-}
-.layout:not(.with-crosshair-preview) .actions.task-settings-actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: stretch;
-  gap: 10px;
-}
-.task-settings-actions .action {
-  width: 100%;
-  min-height: 44px;
-  white-space: normal;
-}
-@container (max-width: 560px) {
-  .layout:not(.with-crosshair-preview) .actions.task-settings-actions {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 .layout:not(.with-crosshair-preview) .field-row {
   grid-template-columns: auto auto;
@@ -2559,7 +2525,6 @@ function renderDataChanged(previous, next) {
     openTab: value.openTab,
     update: value.update,
     updateProgress: value.updateProgress,
-    ocr: value.ocr,
     dayZSettings: settingsWithoutPositionTelemetry(value.dayZ?.settings),
     markerFileStatus: markerFileStatus(value.dayZ?.status),
     battlePass: value.battlePass,
@@ -2713,11 +2678,6 @@ function renderImage() {
       <div class="actions"><button class="action" data-image="center">Центр якоря</button><button class="action" data-image="reset">Сброс позиции</button></div>`)}`;
 }
 
-function renderOcrStatus(ocr = state.ocr) {
-  const ready = !!ocr?.Ready;
-  const status = ready ? "OCR: готово" : "OCR: не установлен";
-  return field("Распознавание текста", { input: `<div class="update-status"><strong>${status}</strong><span>${escapeHtml(ocr?.Message || "Проверка OCR ещё не выполнена.")}</span></div><div class="actions"><button class="action primary" data-command="installOcr" ${ready ? "disabled" : ""}>Установить OCR</button><button class="action" data-command="refreshOcr">Проверить снова</button></div>` });
-}
 
 function renderPerformance() {
   const settings = { ...(state.performanceDefaults || {}), ...(state.dayZ?.settings?.Performance || {}) };
@@ -3054,7 +3014,6 @@ function renderPlayerPosition() {
     <div class="field">
       <div class="compact-row"><h3>Область координат</h3><span class="limit">${s.HasRegion ? "Настроена" : "Не выбрана"}</span></div>
       <div class="actions"><button class="action primary" data-command="selectPlayerPositionRegion">Настроить область координат</button><button class="action" data-command="showPlayerPositionHint">Подсказка</button></div>
-      ${state.ocr?.Ready === false ? `<div class="compact-row"><span class="limit">Для распознавания координат нужен OCR.</span><button class="action" data-command="installOcr">Установить OCR</button></div>` : ""}
       <div class="limit" data-player-position-error hidden></div>
     </div>
     ${settingsDetails("position-display", "Отображение и обновление", `
@@ -3072,7 +3031,6 @@ function renderPlayerPosition() {
     </div>
     <div class="field"><label class="compact-row">Интервал подтверждения на месте, секунд <input class="number" data-position-interval type="number" min="0.5" max="300" step="0.5" value="${s.IntervalSeconds || 1}"></label></div>`)}
     ${settingsDetails("position-diagnostics", "Диагностика", `
-      ${renderOcrStatus()}
       <div class="field">
         <div class="compact-row"><span>Последняя отправка</span><span class="compact-value" data-player-position-sent>—</span></div>
         <div class="compact-row"><span>Ошибок подряд</span><span class="compact-value" data-player-position-errors>0</span></div>
@@ -3149,7 +3107,6 @@ function renderTreasures() {
     ${destinationUi}
     ${createProfile}
     ${settingsDetails("treasure-diagnostics", "Горячая клавиша, OCR и файлы", `
-      ${renderOcrStatus()}
       <div class="field"><div class="compact-row"><span>Горячая клавиша захвата</span><button class="action" data-hotkey="CaptureTreasure">${displayHotkey(state.config.Hotkeys.CaptureTreasure)}</button></div>${hotkeyRegistrationWarning("CaptureTreasure")}</div>
       <div class="actions">
         <button class="action" data-command="openTreasureCapturesFolder">Открыть папку PNG</button>
@@ -3239,6 +3196,13 @@ function renderMonitor() {
 }
 
 const manualTaskDrafts = new Map();
+const battlePassSelectedPages = new Map();
+const battlePassSettingsPages = new Map();
+const battlePassSections = [
+  { key: "Daily", name: "Ежедневные" },
+  { key: "Weekly", name: "Еженедельные" },
+  { key: "Seasonal", name: "Сезонные" }
+];
 
 function renderManualTaskRow(task, isNew = false) {
   const key = isNew ? "new" : task.Id;
@@ -3259,29 +3223,81 @@ function renderManualTaskRow(task, isNew = false) {
 function renderBattlePass() {
   const bp = state.battlePass || { settings: {}, snapshot: { Tasks: [] } };
   const s = bp.settings;
-  const ocr = bp.ocr ?? state.ocr;
   const tasks = bp.snapshot?.Tasks || [];
   const updated = bp.snapshot?.UpdatedAt ? escapeHtml(new Date(bp.snapshot.UpdatedAt).toLocaleString()) : "";
   const monitors = [{ DeviceName: "", DisplayName: "Основной монитор" }, ...(state.monitors || [])];
   const monitorOptions = monitors.map(m => `<option value="${escapeHtml(m.DeviceName)}" ${m.DeviceName === (s.MonitorDeviceName || "") ? "selected" : ""}>${escapeHtml(m.DisplayName)}</option>`).join("");
   const taskCheck = (label, key) => settingRow(label, `<input type="checkbox" data-bp-check="${key}" ${s[key] ? "checked" : ""}>`);
   const taskNumber = (label, key, min, max, fallback) => settingRow(label, `<input type="number" min="${min}" max="${max}" value="${s[key] ?? fallback}" data-bp-number="${key}">`);
-  const taskResults = tasks.map(task => `<li class="compact-row"><span>${escapeHtml(task.Title)}</span><span class="compact-value">${escapeHtml(task.Completed ? "Готово" : task.ProgressText || "—")}</span></li>`).join("");
+  const maxPages = bp.maxPages || 99;
+  const sharedPages = s.SharedPageCount ?? 1;
+  const sharedTasks = s.OcrLayout?.Tasks?.length ?? 5;
+  const sections = battlePassSections.map(section => {
+    const scan = s[`${section.key}Scan`] ?? { UseShared: section.key !== "Weekly", PageCount: 2 };
+    const taskCount = scan.UseShared ? sharedTasks : scan.OcrLayout?.Tasks?.length ?? sharedTasks;
+    return { ...section, scan, taskCount, pages: scan.UseShared ? sharedPages : scan.PageCount };
+  });
+  const pageCountInput = (path, value) => settingRow("Страниц", `<input type="number" min="1" max="${maxPages}" value="${value}" data-bp-page-count="${path}">`);
+  const pageOptions = (section, select) => Array.from({ length: section.pages }, (_, index) => {
+    const page = index + 1;
+    return `<option value="${page}" ${page === select ? "selected" : ""}>Страница ${page}</option>`;
+  }).join("");
+  const renderPageSettings = section => {
+    const number = Math.min(battlePassSettingsPages.get(section.key) ?? 1, section.pages);
+    const settings = section.scan.Pages?.[number];
+    const ownLayout = settings?.UseSection === false;
+    const count = ownLayout ? settings.OcrLayout?.Tasks?.length ?? section.taskCount : section.taskCount;
+    return settingsDetails(`tasks-pages-${section.key}`, "Настройки по страницам", `
+      <div class="compact-stack" data-bp-page-settings="${section.key}" data-bp-page-number="${number}">
+        ${settingRow("Страница", `<select data-bp-settings-page aria-label="${section.name} · настройка страницы">${pageOptions(section, number)}</select>`)}
+        ${settingRow("Зоны и количество заданий", `<select data-bp-page-sharing><option value="section" ${ownLayout ? "" : "selected"}>Как на вкладке</option><option value="own" ${ownLayout ? "selected" : ""}>Отдельные для страницы</option></select>`)}
+        <div class="compact-row">
+          <span>Заданий на странице · ${count}</span>
+          ${ownLayout ? `<button class="action" data-command="calibrateBattlePassZones:${section.key}:${number}">Настроить зоны страницы</button>` : ""}
+        </div>
+      </div>`);
+  };
+  const hasSeparateSettings = sections.some(section =>
+    !section.scan.UseShared || Object.values(section.scan.Pages ?? {}).some(page => page?.UseSection === false));
+  const taskResults = tasks.map(task => `<li class="compact-row"><div><div>${escapeHtml(task.Title)}</div><div class="limit">${escapeHtml(task.PageName ?? "")}</div></div><span class="compact-value">${escapeHtml(task.Completed ? "Готово" : task.ProgressText || "—")}</span></li>`).join("");
   return `<h2>Отслеживание заданий</h2>
     <div class="settings-workspace">
       <div class="compact-stack">
         <div class="field"><h3>Сканирование Battle Pass</h3>
           <div class="limit">Откройте нужную страницу заданий в DayZ.</div>
-          <div class="actions task-settings-actions">
-            <button class="action primary" data-command="scanBattlePassDaily">Ежедневные</button>
-            <button class="action" data-command="scanBattlePassSeasonal">Сезонные</button>
-            <button class="action" data-command="scanBattlePassWeeklyPage1">Еженедельные · стр. 1</button>
-            <button class="action" data-command="scanBattlePassWeeklyPage2">Еженедельные · стр. 2</button>
-          </div>
+          ${sections.map(section => {
+            const selected = Math.min(battlePassSelectedPages.get(section.key) ?? 1, section.pages);
+            return `<div class="compact-row" data-bp-scan-row="${section.key}">
+              <span>${section.name}</span>
+              <div class="actions">
+                ${section.pages > 1 ? `<select data-bp-scan-page aria-label="${section.name} · страница">${pageOptions(section, selected)}</select>` : ""}
+                <button class="action" data-bp-scan>Сканировать</button>
+              </div>
+            </div>`;
+          }).join("")}
           ${updated ? `<div class="limit">Обновлено ${updated}</div>` : ""}
-          ${ocr?.Ready === false ? `<div class="compact-row"><span class="limit">Для сканирования нужен OCR.</span><button class="action" data-command="installOcr">Установить OCR</button></div>` : ""}
         </div>
         <div class="field"><h3>Распознанные задания</h3>${taskResults ? `<ul class="task-result-list">${taskResults}</ul>` : '<div class="limit">Пока нет распознанных заданий.</div>'}</div>
+        ${settingsDetails("tasks-scan-layout", "Страницы и количество заданий", `
+          <div class="field compact-stack">
+            <h3>Общие настройки</h3>
+            ${pageCountInput("SharedPageCount", sharedPages)}
+            <div class="compact-row"><span>Заданий на странице · ${sharedTasks}</span><button class="action" data-command="calibrateBattlePassZones">Настроить зоны</button></div>
+            ${hasSeparateSettings ? '<div class="actions"><button class="action" data-bp-share-all>Применить общие ко всем</button></div>' : ""}
+          </div>
+          ${sections.map(section => `<div class="field compact-stack">
+            ${settingRow(section.name, `<select data-bp-sharing="${section.key}Scan"><option value="shared" ${section.scan.UseShared ? "selected" : ""}>Общие</option><option value="own" ${section.scan.UseShared ? "" : "selected"}>Отдельные</option></select>`)}
+            ${section.scan.UseShared ? "" : `
+              ${pageCountInput(`${section.key}Scan.PageCount`, section.pages)}
+              <div class="compact-row"><span>Заданий на странице по умолчанию · ${section.taskCount}</span><button class="action" data-command="calibrateBattlePassZones:${section.key}">Настроить зоны</button></div>`}
+            ${renderPageSettings(section)}
+          </div>`).join("")}
+          ${settingRow("Страница для горячей клавиши", `<select data-bp-select="CapturePage">${sections.map(section =>
+            `<optgroup label="${section.name}">${Array.from({ length: section.pages }, (_, index) => {
+              const key = `${section.key}:${index + 1}`;
+              return `<option value="${key}" ${s.CapturePage === key ? "selected" : ""}>Страница ${index + 1}</option>`;
+            }).join("")}</optgroup>`).join("")}</select>`)}
+        `)}
         ${settingsDetails("tasks-overlay", "Оверлей заданий", `
           ${taskCheck("Показывать оверлей", "OverlayVisible")}
           ${taskCheck("Показывать только в DayZ", "ShowOnlyInGame")}
@@ -3296,10 +3312,8 @@ function renderBattlePass() {
           ${taskNumber("Непрозрачность", "Opacity", 40, 255, 230)}
           <div class="actions"><button class="action" data-command="resetBattlePassOverlayBounds">Сбросить положение и размер оверлея</button></div>`)}
         ${settingsDetails("tasks-diagnostics", "Зоны захвата и диагностика", `
-          ${renderOcrStatus(ocr)}
           ${taskCheck("Сохранять отладочный снимок", "SaveDebugScreenshot")}
           <div class="actions">
-            <button class="action" data-command="calibrateBattlePassZones">Настроить зоны на экране</button>
             <button class="action" data-command="showBattlePassDebug">Открыть отладочный снимок</button>
             <button class="action danger" data-command="clearBattlePass">Очистить данные</button>
           </div>`)}
@@ -3400,10 +3414,6 @@ function renderDayZ() {
 }
 
 function renderUpdates() {
-  if (state.microsoftStore) return `<h2>Обновление</h2>
-    <div class="field"><h3>Microsoft Store</h3><div class="limit">Обновления доступны в библиотеке магазина.</div>
-      <div class="actions"><button class="action primary" data-command="checkUpdate">Открыть Microsoft Store</button></div>
-    </div>`;
   const info = state.update;
   const operation = state.updateProgress || {};
   const busy = !!operation.IsBusy;
@@ -3594,6 +3604,51 @@ function bindEditorEvents() {
     });
   });
   document.querySelectorAll("[data-bp-check]").forEach(input => input.addEventListener("change", () => updateBattlePass(settings => settings[input.dataset.bpCheck] = input.checked)));
+  document.querySelectorAll("[data-bp-scan-row]").forEach(row => {
+    const section = row.dataset.bpScanRow;
+    const select = row.querySelector("[data-bp-scan-page]");
+    select?.addEventListener("change", () => battlePassSelectedPages.set(section, Number(select.value)));
+    row.querySelector("[data-bp-scan]").addEventListener("click", () => {
+      post({ type: "command", name: `scanBattlePass:${section}:${select?.value ?? 1}` });
+    });
+  });
+  document.querySelectorAll("[data-bp-page-count]").forEach(input => input.addEventListener("change", () => {
+    const value = Math.min(Number(input.max), Math.max(1, Math.trunc(Number(input.value) || 1)));
+    updateBattlePass(settings => setPath(settings, input.dataset.bpPageCount, value));
+  }));
+  document.querySelectorAll("[data-bp-sharing]").forEach(select => select.addEventListener("change", () => {
+    updateBattlePass(settings => {
+      const scan = settings[select.dataset.bpSharing];
+      scan.UseShared = select.value === "shared";
+      if (!scan.UseShared && !scan.OcrLayout) {
+        scan.PageCount = settings.SharedPageCount;
+        scan.OcrLayout = clone(settings.OcrLayout);
+      }
+    });
+  }));
+  document.querySelectorAll("[data-bp-page-settings]").forEach(panel => {
+    const section = panel.dataset.bpPageSettings;
+    const number = Number(panel.dataset.bpPageNumber);
+    const pageSelect = panel.querySelector("[data-bp-settings-page]");
+    pageSelect.addEventListener("change", () => {
+      battlePassSettingsPages.set(section, Number(pageSelect.value));
+      render();
+    });
+    const sharing = panel.querySelector("[data-bp-page-sharing]");
+    sharing.addEventListener("change", () => updateBattlePass(settings => {
+      const scan = settings[`${section}Scan`];
+      scan.Pages ??= {};
+      scan.Pages[number] ??= {};
+      scan.Pages[number].UseSection = sharing.value === "section";
+    }));
+  });
+  document.querySelector("[data-bp-share-all]")?.addEventListener("click", () => updateBattlePass(settings => {
+    battlePassSections.forEach(section => {
+      const scan = settings[`${section.key}Scan`];
+      scan.UseShared = true;
+      Object.values(scan.Pages ?? {}).forEach(page => page.UseSection = true);
+    });
+  }));
   document.querySelectorAll("[data-manual-row]").forEach(row => {
     const key = row.dataset.manualRow;
     const read = () => ({

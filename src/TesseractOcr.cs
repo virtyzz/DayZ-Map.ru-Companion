@@ -1,72 +1,67 @@
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
+using System.Text;
 
 namespace CrosshairMarker;
 
-internal sealed record OcrStatus(bool Ready, string Message, string? ExecutablePath = null);
-
 internal static class TesseractOcr
 {
-    public static async Task<string> RunAsync(string executable, string imagePath, CancellationToken cancellationToken)
+    private static readonly string RuntimeDirectory = Path.Combine(AppContext.BaseDirectory, "ocr");
+    private static readonly string ExecutablePath = Path.Combine(RuntimeDirectory, "tesseract.exe");
+    private static readonly string LanguageDirectory = Path.Combine(RuntimeDirectory, "tessdata");
+    private const string UnavailableMessage = "Встроенный OCR недоступен. Переустановите Companion.";
+
+    public static async Task<string?> RunAsync(string imagePath, CancellationToken cancellationToken, int segmentation = 6)
     {
-        using var process = Process.Start(new ProcessStartInfo(executable, $"\"{imagePath}\" stdout -l rus+eng --psm 6 --dpi 192")
+        cancellationToken.ThrowIfCancellationRequested();
+        var start = new ProcessStartInfo(ExecutablePath)
         {
+            WorkingDirectory = RuntimeDirectory,
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
-            StandardOutputEncoding = System.Text.Encoding.UTF8,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true
-        }) ?? throw new InvalidOperationException("Не удалось запустить Tesseract.");
-        var output = await process.StandardOutput.ReadToEndAsync(cancellationToken);
-        await process.WaitForExitAsync(cancellationToken);
-        if (process.ExitCode != 0) throw new InvalidOperationException("Tesseract не смог распознать выбранную область.");
-        return output;
-    }
-    public static void Install()
-    {
-        if (AppDistribution.IsMicrosoftStore)
+        };
+        foreach (var argument in new[]
         {
-            System.Windows.Forms.MessageBox.Show("OCR входит в пакет приложения. Если файлы повреждены, восстановите или переустановите приложение через Microsoft Store.", AppIdentity.DisplayName);
-            return;
-        }
+            imagePath, "stdout", "--tessdata-dir", LanguageDirectory, "-l", "rus+eng", "--psm",
+            segmentation.ToString(CultureInfo.InvariantCulture), "--dpi", "192"
+        })
+            start.ArgumentList.Add(argument);
+
+        using var process = new Process { StartInfo = start };
         try
         {
-            Process.Start(new ProcessStartInfo("winget.exe", "install --id tesseract-ocr.tesseract --exact --accept-package-agreements --accept-source-agreements") { UseShellExecute = true });
+            if (!process.Start()) throw new DayZCompanionException(UnavailableMessage);
         }
-        catch (System.ComponentModel.Win32Exception)
+        catch (Win32Exception ex)
         {
-            Process.Start(new ProcessStartInfo("https://github.com/tesseract-ocr/tesseract/releases/latest") { UseShellExecute = true });
+            AppRuntimeLog.Error("Bundled OCR could not start", ex);
+            throw new DayZCompanionException(UnavailableMessage);
         }
-    }
 
-    public static OcrStatus Detect()
-    {
-        var candidates = new[]
+        var output = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        var error = process.StandardError.ReadToEndAsync(cancellationToken);
+        try
         {
-            AppDistribution.IsMicrosoftStore ? Path.Combine(AppContext.BaseDirectory, "ocr", "tesseract.exe") : "",
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Tesseract-OCR", "tesseract.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tesseract-OCR", "tesseract.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Tesseract-OCR", "tesseract.exe"),
-            "tesseract.exe"
-        };
-        foreach (var executable in candidates.Where(path => path == "tesseract.exe" || File.Exists(path)))
-        {
-            try
-            {
-                using var process = Process.Start(new ProcessStartInfo(executable, "--list-langs")
-                {
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                });
-                if (process is null || !process.WaitForExit(5000) || process.ExitCode != 0) continue;
-                var languages = process.StandardOutput.ReadToEnd().Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-                return languages.Contains("rus") && languages.Contains("eng")
-                    ? new(true, "Tesseract OCR готов: rus и eng найдены.", executable)
-                    : new(false, "В Tesseract должны быть установлены языки rus и eng.", executable);
-            }
-            catch (System.ComponentModel.Win32Exception) { }
+            await process.WaitForExitAsync(cancellationToken);
+            await Task.WhenAll(output, error);
         }
-        return new(false, "Tesseract OCR не установлен.");
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            try { process.Kill(); }
+            catch (InvalidOperationException) { }
+            await process.WaitForExitAsync(CancellationToken.None);
+            throw;
+        }
+
+        if (process.ExitCode == 0) return await output;
+        if (!File.Exists(Path.Combine(LanguageDirectory, "rus.traineddata")) ||
+            !File.Exists(Path.Combine(LanguageDirectory, "eng.traineddata")) || process.ExitCode < 0)
+            throw new DayZCompanionException(UnavailableMessage);
+        return null;
     }
 }

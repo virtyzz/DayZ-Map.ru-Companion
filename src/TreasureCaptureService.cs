@@ -1,7 +1,5 @@
-using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
-using System.Text;
 using System.Text.RegularExpressions;
 
 namespace CrosshairMarker;
@@ -49,35 +47,24 @@ internal sealed class TreasureCaptureService
 
     public async Task RecognizeCaptureAsync(TreasureCapture capture, CancellationToken cancellationToken = default)
     {
-        var executable = FindTesseract();
-        if (executable is null) throw new InvalidOperationException("Tesseract OCR с языками rus и eng не найден.");
         using var source = new Bitmap(capture.ImagePath);
-        var ocr = await RecognizeAsync(executable, source, cancellationToken);
+        var ocr = await RecognizeAsync(source, cancellationToken);
         capture.RawText = ocr.RawText;
         capture.X = ocr.X;
         capture.Z = ocr.Z;
         capture.Status = ocr.Status;
     }
 
-    public async Task<TreasureOcrResult> RecognizeAsync(string executable, Bitmap image, CancellationToken cancellationToken = default)
+    private static async Task<TreasureOcrResult> RecognizeAsync(Bitmap image, CancellationToken cancellationToken)
     {
         var temporary = Path.Combine(Path.GetTempPath(), "dayz-treasure-" + Guid.NewGuid().ToString("N") + ".png");
         try
         {
             using (var prepared = Prepare(image)) prepared.Save(temporary, ImageFormat.Png);
-            var start = new ProcessStartInfo(executable, $"\"{temporary}\" stdout -l rus+eng --psm 6 --dpi 192")
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                CreateNoWindow = true
-            };
-            using var process = Process.Start(start) ?? throw new InvalidOperationException("Не удалось запустить Tesseract.");
-            var raw = await process.StandardOutput.ReadToEndAsync(cancellationToken);
-            await process.WaitForExitAsync(cancellationToken);
-            if (process.ExitCode != 0) return new TreasureOcrResult("", null, null, TreasureRecognitionStatus.Ambiguous, "Tesseract не смог распознать выбранную область.");
-            return Parse(raw);
+            var raw = await TesseractOcr.RunAsync(temporary, cancellationToken);
+            return raw is null
+                ? new TreasureOcrResult("", null, null, TreasureRecognitionStatus.Ambiguous, "Tesseract не смог распознать выбранную область.")
+                : Parse(raw);
         }
         finally
         {
@@ -119,26 +106,4 @@ internal sealed class TreasureCaptureService
         return output;
     }
 
-    private static string? FindTesseract()
-    {
-        var candidates = new[]
-        {
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Tesseract-OCR", "tesseract.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tesseract-OCR", "tesseract.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Tesseract-OCR", "tesseract.exe"),
-            "tesseract.exe"
-        };
-        foreach (var candidate in candidates.Where(path => path == "tesseract.exe" || File.Exists(path)))
-        {
-            try
-            {
-                using var process = Process.Start(new ProcessStartInfo(candidate, "--list-langs") { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true });
-                if (process is null || !process.WaitForExit(5000) || process.ExitCode != 0) continue;
-                var languages = process.StandardOutput.ReadToEnd();
-                if (languages.Contains("rus") && languages.Contains("eng")) return candidate;
-            }
-            catch (System.ComponentModel.Win32Exception) { }
-        }
-        return null;
-    }
 }

@@ -15,6 +15,9 @@ internal sealed class BattlePassOverlayForm : Form
     private const int CollapsedHeight = 52;
     private const int WsExNoActivate = 0x08000000;
     private const int WsExToolWindow = 0x00000080;
+    private static readonly Color ScanText = Color.FromArgb(255, 202, 132);
+    private static readonly Color ScanFill = Color.FromArgb(48, 34, 20);
+    private static readonly Color ScanBorder = Color.FromArgb(112, 78, 40);
     private static readonly IntPtr MaNoActivate = new(3);
     private static readonly IntPtr HtClient = new(1);
     private BattlePassSettings settings = new();
@@ -31,6 +34,7 @@ internal sealed class BattlePassOverlayForm : Form
     private Point resizeStartScreen;
     private readonly Dictionary<string, Rectangle> taskBounds = [];
     private readonly Dictionary<string, Rectangle> actionBounds = [];
+    private ContextMenuStrip? scanPageMenu;
     private string? clickedAction;
     private int scrollOffset;
     private int contentHeight;
@@ -81,7 +85,8 @@ internal sealed class BattlePassOverlayForm : Form
         return true;
     }
 
-    private bool CanInterceptActionAt(Point point) => Visible && (!BoundToGame || WindowFromPoint(point) == Handle);
+    private bool CanInterceptActionAt(Point point) => Visible && scanPageMenu?.Visible != true &&
+        (!BoundToGame || WindowFromPoint(point) == Handle);
 
     [DllImport("user32.dll")]
     private static extern IntPtr WindowFromPoint(Point point);
@@ -111,6 +116,7 @@ internal sealed class BattlePassOverlayForm : Form
         {
             visibilityTimer.Dispose();
             watchdog.Dispose();
+            scanPageMenu?.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -244,36 +250,54 @@ internal sealed class BattlePassOverlayForm : Form
         var contentClip = e.Graphics.Save();
         e.Graphics.SetClip(new Rectangle(0, 60, Width, Math.Max(0, Height - 60)));
         var y = 60 - scrollOffset;
-        y = DrawGroup("daily", "ЕЖЕДНЕВНЫЕ ЗАДАНИЯ", tasks.Where(task => task.Page == BattlePassPage.Daily), settings.DailyCollapsed, ["scan:Daily"]);
-        y = DrawGroup("weekly", "ЕЖЕНЕДЕЛЬНЫЕ ЗАДАНИЯ", tasks.Where(task => task.Page is BattlePassPage.WeeklyPage1 or BattlePassPage.WeeklyPage2), settings.WeeklyCollapsed, ["scan:WeeklyPage1", "scan:WeeklyPage2"]);
-        y = DrawGroup("seasonal", "СЕЗОННЫЕ ЗАДАНИЯ", tasks.Where(task => task.Page == BattlePassPage.Seasonal), settings.SeasonalCollapsed, ["scan:Seasonal"]);
+        y = DrawGroup("daily", BattlePassSection.Daily, settings.DailyCollapsed);
+        y = DrawGroup("weekly", BattlePassSection.Weekly, settings.WeeklyCollapsed);
+        y = DrawGroup("seasonal", BattlePassSection.Seasonal, settings.SeasonalCollapsed);
         y = DrawManualTasksGroup();
         contentHeight = y + scrollOffset + 10;
         if (tasks.Count == 0) e.Graphics.DrawString("Нет подходящих заданий", taskFont, Brushes.LightGray, 14, y);
         e.Graphics.Restore(contentClip);
         DrawScrollBar(e.Graphics);
 
-        int DrawGroup(string key, string label, IEnumerable<BattlePassTask> groupTasks, bool collapsed, string[] scans)
+        int DrawGroup(string key, BattlePassSection section, bool collapsed)
         {
-            const int scanButtonWidth = 70;
-            const int buttonGap = 6;
-            var buttonsWidth = scanButtonWidth * scans.Length + buttonGap * (scans.Length - 1);
-            var buttonX = Width - buttonsWidth - 14;
-            var header = new Rectangle(10, y, Math.Max(40, buttonX - 16), settings.FontSize + 14);
+            const int inset = 14;
+            const int gap = 6;
+            var lineHeight = settings.FontSize + 18;
+            var count = settings.PageCount(section);
+            var label = (collapsed ? "▶ " : "▼ ") + BattlePassPage.SectionName(section).ToUpperInvariant();
+            var numberedWidth = Math.Max(58, (int)Math.Ceiling(e.Graphics.MeasureString($"Скан {count}", smallFont).Width) + 10);
+            var numberedRowWidth = count * numberedWidth + (count - 1) * gap;
+            var inline = count > 1 && numberedRowWidth <= Width - 2 * inset;
+            var buttonsWidth = inline ? numberedRowWidth : Math.Max(70, (int)Math.Ceiling(e.Graphics.MeasureString("Скан ▾", smallFont).Width) + 10);
+            var buttonX = Width - inset - buttonsWidth;
+            var labelWidth = (int)Math.Ceiling(e.Graphics.MeasureString(label, taskFont).Width);
+            var ownRow = inline && inset + labelWidth + gap > buttonX;
+            var headerRight = ownRow ? Width - inset : buttonX - gap;
+            var header = new Rectangle(inset, y, Math.Max(1, headerRight - inset), lineHeight);
             actionBounds["toggle:" + key] = header;
-            e.Graphics.DrawString((collapsed ? "▶ " : "▼ ") + label, taskFont, Brushes.Orange, 14, y);
-            foreach (var scan in scans)
+            using (var format = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                e.Graphics.DrawString(label, taskFont, Brushes.Orange, header, format);
+            var buttonY = ownRow ? y + lineHeight : y;
+            if (inline)
             {
-                var button = new Rectangle(buttonX, y, scanButtonWidth, settings.FontSize + 10);
-                actionBounds[scan] = button;
-                using var buttonBrush = new SolidBrush(Color.FromArgb(210, 80, 50, 5));
-                e.Graphics.FillRectangle(buttonBrush, button);
-                e.Graphics.DrawString(scans.Length == 2 ? (scan.EndsWith("1") ? "Скан 1" : "Скан 2") : "Скан", smallFont, Brushes.Orange, button.Left + 4, button.Top + 2);
-                buttonX += scanButtonWidth + buttonGap;
+                for (var number = 1; number <= count; number++)
+                {
+                    var page = new BattlePassPage(section, number);
+                    var button = new Rectangle(buttonX, buttonY, numberedWidth, lineHeight - 4);
+                    DrawScanButton(e.Graphics, smallFont, button, $"Скан {number}", $"scan:{page}");
+                    buttonX += numberedWidth + gap;
+                }
             }
-            y += settings.FontSize + 18;
+            else
+            {
+                var button = new Rectangle(buttonX, buttonY, buttonsWidth, lineHeight - 4);
+                var action = count == 1 ? $"scan:{new BattlePassPage(section, 1)}" : $"scan:menu:{section}";
+                DrawScanButton(e.Graphics, smallFont, button, count == 1 ? "Скан" : "Скан ▾", action);
+            }
+            y = buttonY + lineHeight;
             if (collapsed) return y;
-            foreach (var task in groupTasks)
+            foreach (var task in tasks.Where(task => task.Page.Section == section))
             {
                 var color = task.Completed ? Color.FromArgb(90, 220, 125) : Color.White;
                 using var brush = new SolidBrush(color);
@@ -339,10 +363,28 @@ internal sealed class BattlePassOverlayForm : Form
         }
     }
 
+    private void DrawScanButton(Graphics graphics, Font font, Rectangle button, string caption, string action)
+    {
+        actionBounds[action] = button;
+        using var fill = new SolidBrush(ScanFill);
+        using var border = new Pen(ScanBorder);
+        using var text = new SolidBrush(ScanText);
+        using var format = new StringFormat
+        {
+            Alignment = StringAlignment.Center,
+            LineAlignment = StringAlignment.Center,
+            FormatFlags = StringFormatFlags.NoWrap
+        };
+        graphics.FillRectangle(fill, button);
+        graphics.DrawRectangle(border, button.X, button.Y, button.Width - 1, button.Height - 1);
+        graphics.DrawString(caption, font, text, button, format);
+    }
+
     private IEnumerable<BattlePassTask> FilteredTasks() => snapshot.Tasks
-        .Where(task => task.Page switch { BattlePassPage.Daily => settings.ShowDaily, BattlePassPage.Seasonal => settings.ShowSeasonal, _ => settings.ShowWeekly })
+        .Where(settings.ContainsTask)
+        .Where(task => task.Page.Section switch { BattlePassSection.Daily => settings.ShowDaily, BattlePassSection.Seasonal => settings.ShowSeasonal, _ => settings.ShowWeekly })
         .Where(task => settings.ShowCompleted || !task.Completed)
-        .OrderBy(task => task.Page).ThenBy(task => task.Slot);
+        .OrderBy(task => task.Page.Section).ThenBy(task => task.Page.Number).ThenBy(task => task.Slot);
 
     private int CalculateHeight()
     {
@@ -620,6 +662,81 @@ internal sealed class BattlePassOverlayForm : Form
         Invalidate();
     }
 
+    private void SelectScanPage(BattlePassSection section, Rectangle button)
+    {
+        var count = settings.PageCount(section);
+        if (count == 1)
+        {
+            RequestScan(new(section, 1));
+            return;
+        }
+
+        scanPageMenu?.Dispose();
+        var menu = scanPageMenu = new ContextMenuStrip
+        {
+            ShowImageMargin = false,
+            ForeColor = ScanText,
+            BackColor = ScanMenuColors.Background,
+            Renderer = new ToolStripProfessionalRenderer(new ScanMenuColors()) { RoundedEdges = false }
+        };
+        BattlePassPage? selectedPage = null;
+        for (var number = 1; number <= count; number++)
+        {
+            menu.Items.Add(new ToolStripMenuItem($"Скан {number}")
+            {
+                Tag = new BattlePassPage(section, number),
+                ForeColor = ScanText,
+                Padding = new Padding(6, 3, 10, 3)
+            });
+        }
+        menu.ItemClicked += (_, e) => selectedPage = e.ClickedItem?.Tag as BattlePassPage?;
+        menu.Closed += (_, _) =>
+        {
+            scanPageMenu = null;
+            if (IsDisposed || Disposing || !IsHandleCreated)
+            {
+                menu.Dispose();
+                return;
+            }
+            BeginInvoke(() =>
+            {
+                menu.Dispose();
+                if (selectedPage is { } page) RequestScan(page);
+                else ResetActionInput();
+            });
+        };
+        menu.Show(PointToScreen(new Point(button.Left, button.Bottom)));
+    }
+
+    private sealed class ScanMenuColors : ProfessionalColorTable
+    {
+        public static readonly Color Background = Color.FromArgb(24, 24, 23);
+        public override Color ToolStripDropDownBackground => Background;
+        public override Color MenuBorder => ScanBorder;
+        public override Color MenuItemSelected => ScanFill;
+        public override Color MenuItemBorder => ScanBorder;
+        public override Color MenuItemSelectedGradientBegin => ScanFill;
+        public override Color MenuItemSelectedGradientEnd => ScanFill;
+    }
+
+    private void RequestScan(BattlePassPage page)
+    {
+        SyncCurrentBoundsToSettings();
+        SettingsPersistRequested?.Invoke(settings.Clone());
+        BeginInvoke(() =>
+        {
+            ResetActionInput();
+            ScanRequested?.Invoke(page);
+        });
+    }
+
+    private void ResetActionInput()
+    {
+        if (!actionInputArmed) return;
+        actionInputArmed = false;
+        RecreateHandle();
+    }
+
     private void ActivateAction(string action)
     {
         if (action == "manual:add")
@@ -631,16 +748,17 @@ internal sealed class BattlePassOverlayForm : Form
             });
             return;
         }
-        if (action.StartsWith("scan:", StringComparison.Ordinal) && Enum.TryParse<BattlePassPage>(action[5..], out var page))
+        if (action.StartsWith("scan:menu:", StringComparison.Ordinal) &&
+            Enum.TryParse<BattlePassSection>(action[10..], out var section) &&
+            actionBounds.TryGetValue(action, out var scanButton))
         {
-            SyncCurrentBoundsToSettings();
-            SettingsPersistRequested?.Invoke(settings.Clone());
-            BeginInvoke(() =>
-            {
-                actionInputArmed = false;
-                RecreateHandle();
-                ScanRequested?.Invoke(page);
-            });
+            SelectScanPage(section, scanButton);
+            return;
+        }
+        if (action.StartsWith("scan:", StringComparison.Ordinal) &&
+            BattlePassPage.TryParse(action[5..], out var page))
+        {
+            RequestScan(page);
             return;
         }
         switch (action)

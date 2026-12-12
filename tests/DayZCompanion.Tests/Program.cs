@@ -88,6 +88,13 @@ var tests = new (string Name, Action Run)[]
     ("старая позиция окна переносится в настройки Companion", LegacyWindowBoundsAreMigrated),
     ("API проверяет Origin и PNA preflight", ApiChecksOriginAndPreflight),
     ("Battle Pass settings normalise OCR layout", BattlePassSettingsNormalize),
+    ("Battle Pass loads the calibrated defaults on a fresh install", BattlePassDefaultCardLayout),
+    ("Battle Pass replaces legacy OCR zones once and keeps later customization", BattlePassLegacyPresetUpgrade),
+    ("Battle Pass scan settings share or separate pages and zones by tab", BattlePassSectionSettingsRoundTrip),
+    ("Battle Pass pages keep separate task counts and OCR zones", BattlePassPageLayoutsRoundTrip),
+    ("Battle Pass snapshots preserve legacy pages and update each page independently", BattlePassSnapshotPagesAreIndependent),
+    ("Battle Pass lays out repeated zones in a horizontal or vertical line", BattlePassArrangesTaskZones),
+    ("Battle Pass OCR task zones migrate and retain independent positions", BattlePassOcrTaskZonesRoundTrip),
     ("Battle Pass scan hotkey is reset once", BattlePassScanHotkeyIsResetOnce),
     ("update reminder observes the 12-hour interval", UpdateReminderObservesInterval),
     ("Treasure OCR recognizes labeled coordinates", TreasureOcrRecognizesCoordinates),
@@ -475,6 +482,297 @@ static void BattlePassSettingsNormalize()
     True(settings.TitleWidth <= 1, "ширина OCR-зоны не должна выходить за экран");
     True(settings.ProgressX <= .95, "ProgressX должен быть ограничен");
     True(settings.ShowDaily || settings.ShowWeekly || settings.ShowSeasonal, "должен остаться хотя бы один тип задач");
+}
+
+static void BattlePassDefaultCardLayout()
+{
+    var directory = Path.Combine(Path.GetTempPath(), "companion-battle-pass-" + Guid.NewGuid().ToString("N"));
+    var settingsFile = Path.Combine(directory, "battle-pass-settings.json");
+    try
+    {
+        var store = new BattlePassStore(directory);
+        var settings = store.LoadSettings();
+        Equal(1, settings.PageCount(BattlePassSection.Daily), "the daily tab must have one page");
+        Equal(2, settings.PageCount(BattlePassSection.Weekly), "the weekly tab must have two pages");
+        Equal(2, settings.PageCount(BattlePassSection.Seasonal), "the seasonal tab must have two pages");
+        var daily = settings.GetOcrLayout(new BattlePassPage(BattlePassSection.Daily, 1));
+        var weekly1 = settings.GetOcrLayout(new BattlePassPage(BattlePassSection.Weekly, 1));
+        var weekly2 = settings.GetOcrLayout(new BattlePassPage(BattlePassSection.Weekly, 2));
+        var seasonal1 = settings.GetOcrLayout(new BattlePassPage(BattlePassSection.Seasonal, 1));
+        var seasonal2 = settings.GetOcrLayout(new BattlePassPage(BattlePassSection.Seasonal, 2));
+        Equal(5, daily.Tasks!.Count, "the daily page must have five cards");
+        Equal(5, weekly1.Tasks!.Count, "weekly page one must have five cards");
+        Equal(5, weekly2.Tasks!.Count, "weekly page two must have five cards");
+        Equal(4, seasonal1.Tasks!.Count, "seasonal page one must have four cards");
+        Equal(2, seasonal2.Tasks!.Count, "seasonal page two must have two cards");
+        Equal(daily.Tasks[4].Title.X, weekly2.Tasks[4].Title.X, "weekly titles must match the calibrated daily positions");
+
+        var screenshot = new System.Drawing.Rectangle(0, 0, 2559, 1439);
+        foreach (var task in daily.Tasks)
+        {
+            var card = new System.Drawing.Rectangle(74 + task.Slot * 487, 387, 464, 853);
+            foreach (var (zone, name, _) in task.Fields())
+                True(card.Contains(zone.ToPixels(screenshot)), $"zone {name} extends outside daily card {task.Slot + 1}");
+            Equal(daily.Tasks[0].Title.Y, task.Title.Y, "titles must be aligned horizontally");
+        }
+        True(daily.Tasks[2].Title.ToPixels(screenshot).Bottom > 464, "the title crop must include its second line");
+        Equal(323, seasonal1.Tasks[0].Title.ToPixels(screenshot).X, "the first seasonal card lost its calibrated position");
+        Equal(809, seasonal2.Tasks[0].Title.ToPixels(screenshot).X, "seasonal page two must start near the center");
+        Equal(1298, seasonal2.Tasks[1].Title.ToPixels(screenshot).X, "the second card on seasonal page two moved");
+
+        seasonal2.Tasks.RemoveAt(1);
+        Equal(2, store.LoadSettings().GetOcrLayout(new BattlePassPage(BattlePassSection.Seasonal, 2)).Tasks!.Count,
+            "editing a new profile changed the built-in layout");
+        store.SaveSettings(settings);
+        Equal(1, store.LoadSettings().GetOcrLayout(new BattlePassPage(BattlePassSection.Seasonal, 2)).Tasks!.Count,
+            "the migration reset edits made to a fresh profile");
+        Equal(1, Directory.GetFiles(directory).Length, "a fresh profile triggered the migration backup");
+    }
+    finally
+    {
+        File.Delete(settingsFile);
+        Directory.Delete(directory);
+    }
+}
+
+static void BattlePassLegacyPresetUpgrade()
+{
+    foreach (var converted in new[] { false, true })
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "companion-battle-pass-" + Guid.NewGuid().ToString("N"));
+        var settingsFile = Path.Combine(directory, "battle-pass-settings.json");
+        var backupFile = Path.Combine(directory, "battle-pass-settings.before-v0.9.2.json");
+        try
+        {
+            var store = new BattlePassStore(directory);
+            var saved = new BattlePassSettings
+            {
+                Left = 120, Top = 204, Width = 480, Height = 395, Opacity = 161, FontSize = 19,
+                FirstRowY = .3, RowStep = .125, CapturePage = new(BattlePassSection.Weekly, 2)
+            };
+            var expected = store.LoadSettings();
+            saved.OcrLayout = BattlePassOcrLayout.FromLegacy(saved);
+            // Cover both an older save and a preview build with independent zones.
+            if (converted)
+            {
+                saved.SharedPageCount = 3;
+                saved.SeasonalScan.Pages[2] = new() { UseSection = false };
+                saved.Normalize();
+                saved.OcrLayout.Tasks![0].Title.X = .28;
+                saved.WeeklyScan.OcrLayout!.Tasks![0].Title.Y = .33;
+            }
+            var originalJson = JsonSerializer.Serialize(saved);
+            File.WriteAllText(settingsFile, originalJson);
+            var upgraded = store.LoadSettings();
+            foreach (var section in Enum.GetValues<BattlePassSection>())
+            {
+                Equal(expected.PageCount(section), upgraded.PageCount(section), "the preset page count did not migrate");
+                for (var number = 1; number <= expected.PageCount(section); number++)
+                {
+                    var page = new BattlePassPage(section, number);
+                    Equal(JsonSerializer.Serialize(expected.GetOcrLayout(page)), JsonSerializer.Serialize(upgraded.GetOcrLayout(page)),
+                        $"the calibrated preset was not applied to {page}");
+                }
+            }
+            Equal((120, 204, 480, 395, 161, 19), (upgraded.Left, upgraded.Top, upgraded.Width, upgraded.Height, upgraded.Opacity, upgraded.FontSize),
+                "the OCR migration changed overlay appearance");
+            Equal(saved.CapturePage, upgraded.CapturePage, "the migration changed a valid hotkey target");
+            Equal(originalJson, File.ReadAllText(backupFile), "the original calibration was not backed up");
+            True(JsonSerializer.Deserialize<BattlePassSettings>(File.ReadAllText(settingsFile))!.CardLayoutMigrationApplied,
+                "the migration marker was not written on the first load");
+
+            upgraded.OcrLayout!.Tasks![0].Title.X = .28;
+            upgraded.WeeklyScan.PageCount = 3;
+            upgraded.SeasonalScan.Pages[2].OcrLayout!.Tasks![0].Title.X = .3;
+            store.SaveSettings(upgraded);
+            var reloaded = new BattlePassStore(directory).LoadSettings();
+            Equal(.28, reloaded.OcrLayout!.Tasks![0].Title.X, "the migration reset shared zone edits");
+            Equal(3, reloaded.PageCount(BattlePassSection.Weekly), "the migration reset section edits");
+            Equal(.3, reloaded.GetOcrLayout(new BattlePassPage(BattlePassSection.Seasonal, 2)).Tasks![0].Title.X,
+                "the migration reset page-specific edits");
+            Equal(originalJson, File.ReadAllText(backupFile), "a later load replaced the backup");
+            Equal(2, Directory.GetFiles(directory).Length, "the migration ran again");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+}
+
+static void BattlePassSectionSettingsRoundTrip()
+{
+    var settings = JsonSerializer.Deserialize<BattlePassSettings>("""{ "CapturePage": "WeeklyPage2" }""")!;
+    settings.Normalize();
+    Equal(new BattlePassPage(BattlePassSection.Weekly, 2), settings.CapturePage, "the legacy capture target was lost");
+    Equal(1, settings.PageCount(BattlePassSection.Daily), "daily page default changed");
+    Equal(2, settings.PageCount(BattlePassSection.Weekly), "weekly page default changed");
+    Equal(1, settings.PageCount(BattlePassSection.Seasonal), "seasonal page default changed");
+
+    settings.SharedPageCount = 3;
+    settings.WeeklyScan.PageCount = 4;
+    settings.WeeklyScan.OcrLayout!.Tasks!.RemoveAt(4);
+    settings.SeasonalScan.UseShared = false;
+    settings.SeasonalScan.PageCount = 1;
+    settings.Normalize();
+    settings.SeasonalScan.OcrLayout!.Tasks!.RemoveRange(1, 4);
+
+    var copy = settings.Clone();
+    copy.WeeklyScan.OcrLayout!.Tasks![0].Title.X = .5;
+    True(settings.WeeklyScan.OcrLayout!.Tasks![0].Title.X < .1, "cloning shared mutable category zones");
+    var restored = JsonSerializer.Deserialize<BattlePassSettings>(JsonSerializer.Serialize(settings))!;
+    restored.Normalize();
+    Equal(3, restored.PageCount(BattlePassSection.Daily), "shared page count did not persist");
+    Equal(4, restored.PageCount(BattlePassSection.Weekly), "separate page count did not persist");
+    Equal(5, restored.GetOcrLayout(BattlePassSection.Daily).Tasks!.Count, "separate task changes affected shared zones");
+    Equal(4, restored.GetOcrLayout(BattlePassSection.Weekly).Tasks!.Count, "weekly task count did not persist");
+    Equal(1, restored.GetOcrLayout(BattlePassSection.Seasonal).Tasks!.Count, "seasonal task count did not persist");
+    True(!restored.ContainsPage(new(BattlePassSection.Seasonal, 2)), "a disabled seasonal page stayed scannable");
+
+    restored.CapturePage = new(BattlePassSection.Weekly, 4);
+    restored.WeeklyScan.UseShared = restored.SeasonalScan.UseShared = true;
+    restored.Normalize();
+    foreach (var section in Enum.GetValues<BattlePassSection>())
+    {
+        Equal(3, restored.PageCount(section), "the shared count was not applied");
+        True(ReferenceEquals(restored.OcrLayout, restored.GetOcrLayout(section)), "the shared layout was not applied");
+    }
+    Equal(new BattlePassPage(BattlePassSection.Weekly, 3), restored.CapturePage, "the hotkey still targeted a disabled page");
+    restored.WeeklyScan.UseShared = false;
+    restored.Normalize();
+    Equal(4, restored.GetOcrLayout(BattlePassSection.Weekly).Tasks!.Count, "re-enabling separate settings lost the layout");
+}
+
+static void BattlePassPageLayoutsRoundTrip()
+{
+    var settings = new BattlePassSettings();
+    settings.SeasonalScan.UseShared = false;
+    settings.SeasonalScan.PageCount = 2;
+    settings.SeasonalScan.Pages[1] = new() { UseSection = false };
+    settings.SeasonalScan.Pages[2] = new() { UseSection = false };
+    settings.Normalize();
+
+    var page1 = new BattlePassPage(BattlePassSection.Seasonal, 1);
+    var page2 = new BattlePassPage(BattlePassSection.Seasonal, 2);
+    settings.GetOcrLayout(page1).Tasks!.RemoveAt(4);
+    settings.GetOcrLayout(page2).Tasks!.RemoveRange(2, 3);
+    settings.GetOcrLayout(page2).Tasks![0].Title.X = .25;
+    var task1 = new BattlePassTask { Page = page1, Slot = 3 };
+    var task2 = new BattlePassTask { Page = page2, Slot = 3 };
+    True(settings.ContainsTask(task1) && !settings.ContainsTask(task2), "task visibility ignored the individual page layout");
+
+    var copy = settings.Clone();
+    copy.GetOcrLayout(page2).Tasks![0].Title.X = .5;
+    var restored = JsonSerializer.Deserialize<BattlePassSettings>(JsonSerializer.Serialize(settings))!;
+    restored.Normalize();
+    Equal(4, restored.GetOcrLayout(page1).Tasks!.Count, "the first seasonal page lost its count");
+    Equal(2, restored.GetOcrLayout(page2).Tasks!.Count, "the second seasonal page lost its count");
+    Equal(.25, restored.GetOcrLayout(page2).Tasks![0].Title.X, "the second seasonal page lost its independent zones");
+    Equal(5, restored.GetOcrLayout(BattlePassSection.Seasonal).Tasks!.Count, "page changes modified the tab's defaults");
+    Equal(5, restored.GetOcrLayout(new BattlePassPage(BattlePassSection.Daily, 1)).Tasks!.Count, "page changes affected another tab");
+
+    restored.SeasonalScan.Pages[2].UseSection = true;
+    restored.Normalize();
+    True(ReferenceEquals(restored.GetOcrLayout(BattlePassSection.Seasonal), restored.GetOcrLayout(page2)),
+        "inheritance did not restore the tab layout");
+    restored.SeasonalScan.PageCount = 1;
+    restored.Normalize();
+    True(!restored.ContainsPage(page2), "the removed page remains scannable");
+    restored.SeasonalScan.PageCount = 2;
+    restored.SeasonalScan.Pages[2].UseSection = false;
+    restored.Normalize();
+    Equal(2, restored.GetOcrLayout(page2).Tasks!.Count, "returning to separate settings lost the old layout");
+}
+
+static void BattlePassSnapshotPagesAreIndependent()
+{
+    var snapshot = JsonSerializer.Deserialize<BattlePassSnapshot>("""
+        { "Tasks": [
+          { "Page": "Daily", "Title": "daily 1" },
+          { "Page": "WeeklyPage2", "Title": "weekly 2", "Pinned": true },
+          { "Page": 3, "Title": "seasonal 1" }
+        ] }
+        """)!;
+    var daily2 = new BattlePassPage(BattlePassSection.Daily, 2);
+    var weekly2 = new BattlePassPage(BattlePassSection.Weekly, 2);
+    var seasonal1 = new BattlePassPage(BattlePassSection.Seasonal, 1);
+    Equal(weekly2, snapshot.Tasks[1].Page, "the legacy weekly page was changed");
+    Equal(seasonal1, snapshot.Tasks[2].Page, "the legacy numeric page was changed");
+    snapshot.ReplacePage(daily2, [new() { Page = daily2, Title = "daily 2" }], DateTimeOffset.UtcNow);
+    snapshot.ReplacePage(weekly2, [new() { Page = weekly2, Title = "weekly 2 refreshed" }], DateTimeOffset.UtcNow);
+    var restored = JsonSerializer.Deserialize<BattlePassSnapshot>(JsonSerializer.Serialize(snapshot))!;
+    Equal(4, restored.Tasks.Count, "scanning one page removed another page's tasks");
+    Equal("daily 1", restored.Tasks.Single(task => task.Page == new BattlePassPage(BattlePassSection.Daily, 1)).Title,
+        "daily page one was overwritten");
+    Equal("daily 2", restored.Tasks.Single(task => task.Page == daily2).Title, "the new page was lost");
+    True(restored.Tasks.Single(task => task.Page == weekly2).Pinned, "rescanning a legacy page lost its pin");
+}
+
+static void BattlePassArrangesTaskZones()
+{
+    var first = new BattlePassOcrTaskZones
+    {
+        Title = new(.125, .125, .125, .0625),
+        Progress = new(.25, .1875, .0625, .0625)
+    };
+    var tasks = new List<BattlePassOcrTaskZones> { first, new() { Slot = 2 }, new() { Slot = 7 } };
+    var layout = new BattlePassOcrLayout { Tasks = tasks };
+    layout.Normalize();
+    tasks = layout.Tasks!;
+
+    True(layout.TryArrangeInLine(.625, .13), "a horizontal layout failed");
+    Equal(.375, tasks[1].Title.X, "the middle title was not evenly spaced");
+    Equal(.125, tasks[1].Title.Y, "nearby clicks should keep the row horizontal");
+    Equal(.75, tasks[2].Progress.X, "copying lost the progress zone's offset");
+    Equal(.0625, tasks[2].Progress.Width, "copying changed the progress zone's width");
+    Equal(.125, first.Title.X, "arranging changed the first task");
+    True(tasks.Select(task => task.Slot).SequenceEqual([0, 2, 7]), "arranging changed task IDs");
+
+    var last = tasks[2];
+    True(!layout.TryArrangeInLine(.875, .125), "an off-screen progress zone was accepted");
+    True(!layout.TryArrangeInLine(.25, .125), "overlapping titles were accepted");
+    True(ReferenceEquals(last, tasks[2]), "a rejected click changed the draft");
+
+    True(layout.TryArrangeInLine(.13, .625), "a vertical layout failed");
+    Equal(.375, tasks[1].Title.Y, "the middle title was not evenly spaced vertically");
+    Equal(.125, tasks[1].Title.X, "nearby clicks should keep the column vertical");
+    tasks[2].Progress.X = .5;
+    Equal(.25, first.Progress.X, "a copied zone shares state with the template");
+}
+
+static void BattlePassOcrTaskZonesRoundTrip()
+{
+    var legacy = JsonSerializer.Deserialize<BattlePassSettings>("""
+        { "OcrLayout": {
+            "Title": { "X": 0.125, "Y": 0.25, "Width": 0.375, "Height": 0.05 },
+            "RowStep": 0.125
+        } }
+        """)!;
+    legacy.Normalize();
+    var original = legacy.OcrLayout!.Tasks!;
+    Equal(5, original.Count, "the previous five-slot layout did not migrate");
+    Equal(.75, original[4].Title.Y, "migration lost the configured row spacing");
+    Equal(.125, original[4].Title.X, "migration moved the title horizontally");
+    Equal(4, original[4].Slot, "migration changed OCR slot IDs");
+
+    var edited = legacy.Clone();
+    var tasks = edited.OcrLayout!.Tasks!;
+    tasks[1].Title = new(.625, .25, .25, .0625);
+    tasks[1].Progress = new(.996, .994, .002, .004);
+    tasks.RemoveAt(2);
+    Equal(.125, original[1].Title.X, "editing a slot mutated its source settings");
+    Equal(.125, tasks[0].Title.X, "editing the second title moved the first title");
+
+    var restored = JsonSerializer.Deserialize<BattlePassSettings>(JsonSerializer.Serialize(edited))!;
+    restored.Normalize();
+    var savedTasks = restored.OcrLayout!.Tasks!;
+    True(savedTasks.Select(task => task.Slot).SequenceEqual([0, 1, 3, 4]), "saved task IDs or count were lost");
+    var image = new System.Drawing.Rectangle(0, 0, 1920, 1080);
+    Equal(new System.Drawing.Rectangle(1200, 270, 480, 67), savedTasks[1].Title.ToPixels(image),
+        "the second title did not retain its position beside the first");
+    var progress = savedTasks[1].Progress.ToPixels(image);
+    True(image.Contains(progress) && progress.X > 1900 && progress.Y > 1060 && progress.Width == 3,
+        "the small progress zone did not retain its position near the bottom-right corner");
 }
 
 static void BattlePassScanHotkeyIsResetOnce()

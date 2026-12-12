@@ -143,7 +143,7 @@ internal sealed class PlayerPositionTrackingController : IDisposable
                     if (recognition is null && frames.TakePending() is { } pending)
                     {
                         recognitionGeneration = generation;
-                        // Preprocessing and locating Tesseract can also take time.
+                        // Preprocessing and OCR can take time.
                         recognition = Task.Run(() => capture.RecognizeFrameAsync(pending, map, token));
                     }
                 }

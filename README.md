@@ -26,7 +26,7 @@
 
 Скачайте установщик из [последнего релиза](https://github.com/virtyzz/DayZ-Map.ru-Companion/releases/latest), запустите его и следуйте шагам установки. После запуска приложение находится в системном трее: двойной клик открывает окно, правый клик — меню.
 
-Для следующих обновлений откройте вкладку «Обновление» и нажмите «Обновить и перезапустить». Companion покажет прогресс скачивания, проверит файл и откроет отдельное окно установки, которое останется до запуска новой версии. Windows запросит разрешение на установку. Кнопка «Скачать установщик» остаётся альтернативой; она также используется для релизов без контрольной суммы. Версия Microsoft Store обновляется через магазин.
+Для следующих обновлений откройте вкладку «Обновление» и нажмите «Обновить и перезапустить». Companion покажет прогресс скачивания, проверит файл и откроет отдельное окно установки, которое останется до запуска новой версии. Windows запросит разрешение на установку. Кнопка «Скачать установщик» остаётся альтернативой; она также используется для релизов без контрольной суммы.
 
 К каждому релизу прикладывается полное описание изменений на русском языке: новые возможности, исправления и важные замечания по обновлению.
 
@@ -92,7 +92,7 @@ The Companion API listens on `127.0.0.1`, and game markers are stored in the loc
 
 Download the installer from the [latest release](https://github.com/virtyzz/DayZ-Map.ru-Companion/releases/latest), run it, and follow the setup steps. The app then lives in the system tray: double-click opens the window and right-click opens its menu.
 
-For subsequent updates, open the Update tab and choose Update and restart. Companion downloads and verifies the installer, then keeps a separate update window open until the new version starts. Windows will ask for installation permission. Download installer remains available as an alternative, including releases without a checksum. Microsoft Store builds update through the Store.
+For subsequent updates, open the Update tab and choose Update and restart. Companion downloads and verifies the installer, then keeps a separate update window open until the new version starts. Windows will ask for installation permission. Download installer remains available as an alternative, including releases without a checksum.
 
 Each release includes detailed Russian release notes covering new features, fixes, and important update notes.
 
