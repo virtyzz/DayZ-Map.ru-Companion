@@ -33,6 +33,9 @@ if (args.Length == 2 && args[0] == "--preview-performance")
 
 var tests = new (string Name, Action Run)[]
 {
+    ("Radial wheel selection and persistence", OverlayWindowTests.WheelSettings),
+    ("Radial wheel cloud delivery", WheelDeliveryTests.Run),
+    ("Radial wheel four preview windows", OverlayWindowTests.WheelPreview),
     ("Editor renders all tabs with and without a connected map", EditorRenderingTests.AllTabsRender),
     ("Editor maximization fits the monitor working area", EditorRenderingTests.MaximizedWindowFitsWorkingArea),
     ("Window capture region follows movement, resize and legacy migration", WindowCaptureTests.RegionGeometryAndMigration),
@@ -54,6 +57,8 @@ var tests = new (string Name, Action Run)[]
     ("A2S rejects malformed and foreign responses", PerformanceTests.ParseRejectsWrongGameAndMalformedResponses),
     ("Steam query port matches game endpoint", PerformanceTests.SteamSelectsMatchingGamePort),
     ("UDP challenge exchange and timeout", PerformanceTests.UdpChallengeAndTimeout),
+    ("UDP late reply resets the query socket", PerformanceTests.UdpLateReplyResetsSocket),
+    ("UDP discards a duplicate after send and excludes challenge time", PerformanceTests.UdpDuplicateAfterSend),
     ("PresentMon v1 and v2 CSV both yield frames", PerformanceTests.PresentMonV1AndV2Csv),
     ("Network events match PID and bidirectional flow", PerformanceTests.ConnectionSelectionIsProcessSpecific),
     ("Overlay settings survive save and monitor changes", PerformanceTests.OverlaySettingsSurviveSaveAndMonitorChanges),
@@ -87,6 +92,7 @@ var tests = new (string Name, Action Run)[]
     ("ошибка записи в каталог файла диагностируется", FileAccessProbeReportsWriteFailure),
     ("старая позиция окна переносится в настройки Companion", LegacyWindowBoundsAreMigrated),
     ("API проверяет Origin и PNA preflight", ApiChecksOriginAndPreflight),
+    ("Battle Pass overlay accent persists and validates HEX", BattlePassAccentColor),
     ("Battle Pass settings normalise OCR layout", BattlePassSettingsNormalize),
     ("Battle Pass loads the calibrated defaults on a fresh install", BattlePassDefaultCardLayout),
     ("Battle Pass replaces legacy OCR zones once and keeps later customization", BattlePassLegacyPresetUpgrade),
@@ -474,6 +480,27 @@ static ImportRequest Request(string server, string mode, string markers)
     return new ImportRequest(server, mode, document.RootElement.EnumerateArray().Select(marker => marker.Clone()).ToList());
 }
 
+static void BattlePassAccentColor()
+{
+    var directory = Path.Combine(Path.GetTempPath(), "companion-accent-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        var store = new BattlePassStore(directory);
+        var settings = store.LoadSettings();
+        Equal("#00E2ED", settings.AccentColor, "Default accent");
+        settings.AccentColor = " 9a41Ff ";
+        store.SaveSettings(settings);
+        Equal("#9A41FF", store.LoadSettings().Clone().AccentColor, "Custom accent lost");
+        foreach (var invalid in new[] { "#ZZZZZZ", "#123", "##123456", "", "#12345678" })
+        {
+            settings.AccentColor = invalid;
+            settings.Normalize();
+            Equal("#00E2ED", settings.AccentColor, "Invalid accent accepted");
+        }
+    }
+    finally { Directory.Delete(directory, true); }
+}
+
 static void BattlePassSettingsNormalize()
 {
     var settings = new BattlePassSettings { TitleX = -1, TitleWidth = 5, ProgressX = 8, FirstRowY = -4, RowStep = 2, Width = 1, ShowDaily = false, ShowWeekly = false };
@@ -820,6 +847,7 @@ static void TreasureBridgeQueuesCoordinates()
     var batch = bridge.GetPending("12345678901234567890");
     Equal(2, batch!.Coordinates.Count, "coordinates were not queued");
     Equal("first", batch.Coordinates[0].CaptureId, "wrong capture was queued");
+    True(!JsonSerializer.SerializeToElement(batch.Coordinates[0]).TryGetProperty("height", out _), "Treasure without GPS should omit height");
     Equal("Treasure", batch.Template.Name, "marker template was not queued");
     Equal(2, batch.Markers.Count, "DayZ markers were not queued");
     var marker = batch.Markers[0].Marker;
@@ -841,6 +869,7 @@ static void PlayerPositionOcrIsStrict()
 {
     var map = new TreasureMapOption("cherno", "Chernarus", 15360, 15360);
     var valid = PlayerPositionCaptureService.Parse("8320 120 6896", map);
+    True(PlayerPositionCaptureService.Parse("8320 -12 6896", map).Position?.Y == -12, "Negative GPS altitude lost");
     True(valid.Position is not null, "three coordinates were not accepted");
     Equal(120, valid.Position!.Y, "height was not preserved");
     True(PlayerPositionCaptureService.Parse("8320 120 6896.", map).Position is not null, "trailing OCR punctuation was not accepted");

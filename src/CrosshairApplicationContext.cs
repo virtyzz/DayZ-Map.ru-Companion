@@ -9,6 +9,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
     private readonly OverlayForm overlay;
     private readonly TrayController tray;
     private readonly HotkeyManager hotkeys;
+    private readonly RadialWheel wheel;
     private readonly DayZCompanionSettingsStore dayZSettingsStore;
     private DayZCompanionServer dayZCompanion;
     private DayZCompanionSettings dayZSettings;
@@ -55,6 +56,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
             onExit: ExitApplication);
 
         hotkeys = new HotkeyManager();
+        wheel = new RadialWheel(config.Wheel);
         treasureStore = new TreasureCaptureStore();
         treasureCaptureService = new TreasureCaptureService(treasureStore);
         treasureMapBridge = new TreasureMapBridge();
@@ -98,6 +100,14 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
             editor?.ApplyPerformancePlacement(placement);
         };
         performanceMonitor = new PerformanceHelperClient();
+        wheel.SaveMarker = (settings, label) =>
+        {
+            var owner = account.Session ?? throw new DayZCompanionException("Войдите в аккаунт Companion");
+            return WheelMarkerDelivery.SendAsync(settings, label,
+                account.GetDestinations(owner.User.Id, includeOfflineMaps: false),
+                playerPositionMapBridge.GetLatestPosition(), performanceMonitor.Snapshot,
+                batch => account.SendTreasuresAsync(owner, batch, batch.Coordinates, CancellationToken.None));
+        };
         performanceMonitor.EnableRejected += _ =>
         {
             dayZSettings.Performance.Enabled = false;
@@ -387,15 +397,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         // The frame must be captured while DayZ still owns the foreground.
         // Opening the editor first makes fullscreen DayZ show its pause menu
         // before the screen snapshot can be taken.
-        var capture = treasureCaptureService.CaptureImage();
-        if (capture is null) return;
-        var captures = treasureStore.Load();
-        captures.Insert(0, capture);
-        treasureStore.Save(captures);
-
-        var editorWasOpen = editor is { IsDisposed: false };
-        OpenEditor("treasures");
-        if (editorWasOpen && editor is not null) editor.QueueTreasureRecognition(capture.Id);
+        treasureCaptureService.CaptureAndQueue();
     }
 
     private void OpenEditor(string tab)
@@ -408,12 +410,14 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         }
 
         editor = new EditorForm(config, updateService, dayZSettings, dayZCompanion.GetStatus(performanceMonitor.Snapshot.Server), battlePassSettings, battlePassStore.LoadSnapshot(), treasureStore, treasureCaptureService, treasureMapBridge, playerPositionMapBridge, playerPositionCaptureService, tab, account, positionSync);
+        editor.WheelPreviewRequested += () => wheel.Preview(editor.Handle);
         editor.ConfigChanged += nextConfig =>
         {
             var startupChanged = config.StartWithWindows != nextConfig.StartWithWindows;
             nextConfig.OverlayVisible = config.OverlayVisible;
             config = nextConfig;
             config.Normalize();
+            wheel.Configure(config.Wheel);
             if (startupChanged)
             {
                 StartupManager.SetEnabled(config.StartWithWindows);
@@ -709,6 +713,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
             ShutdownStep("DayZ Companion HTTP service", () => dayZCompanion.Dispose());
             ShutdownStep("Battle Pass mouse interceptor", () => battlePassClickInterceptor.Dispose());
             ShutdownStep("hotkeys", () => hotkeys.Dispose());
+            ShutdownStep("radial wheel", wheel.Dispose);
             ShutdownStep("tray icon", () => tray.Dispose());
             ShutdownStep("crosshair overlay", () => overlay.Close());
             ShutdownStep("Battle Pass overlay", () => battlePassOverlay.Close());

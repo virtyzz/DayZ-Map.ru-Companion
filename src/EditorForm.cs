@@ -56,11 +56,12 @@ internal sealed class EditorForm : Form
     private string? pendingTab;
     private bool webReady;
     private bool treasureCaptureInProgress;
-    private readonly Queue<string> treasureOcrQueue = new();
-    private bool treasureOcrWorkerRunning;
+    private bool restoringAfterCapture;
+    protected override bool ShowWithoutActivation => restoringAfterCapture;
     private string? treasureFeedback;
 
     public event Action<AppConfig>? ConfigChanged;
+    public event Action? WheelPreviewRequested;
     public event Action<string?>? MonitorChanged;
     public event Action<EditorWindowBounds>? EditorBoundsChanged;
     public event Action? ExitRequested;
@@ -87,8 +88,8 @@ internal sealed class EditorForm : Form
         this.positionSync = positionSync;
         if (account is not null) account.Changed += OnAccountChanged;
         this.playerPositionCaptureService = playerPositionCaptureService;
-        foreach (var capture in treasureStore.Load().Where(item => item.Status is TreasureRecognitionStatus.Queued or TreasureRecognitionStatus.Recognizing)) treasureOcrQueue.Enqueue(capture.Id);
-        _ = ProcessTreasureQueueAsync();
+        treasureCaptureService.QueueChanged += OnTreasureQueueChanged;
+        treasureCaptureService.ResumeQueue();
         pendingTab = initialTab;
         config = source.Clone();
         config.Normalize();
@@ -125,6 +126,7 @@ internal sealed class EditorForm : Form
         FormClosed += (_, _) =>
         {
             if (account is not null) account.Changed -= OnAccountChanged;
+            treasureCaptureService.QueueChanged -= OnTreasureQueueChanged;
             editorLifetime.Cancel();
             editorLifetime.Dispose();
             updateService.ProgressChanged -= OnUpdateProgressChanged;
@@ -256,64 +258,19 @@ internal sealed class EditorForm : Form
         Hide();
         try
         {
-            var capture = treasureCaptureService.CaptureImage();
-            if (capture is null) return;
-            var captures = treasureStore.Load();
-            captures.Insert(0, capture);
-            treasureStore.Save(captures);
-            treasureOcrQueue.Enqueue(capture.Id);
-            _ = ProcessTreasureQueueAsync();
+            treasureCaptureService.CaptureAndQueue();
         }
         finally
         {
             treasureCaptureInProgress = false;
-            Show();
-            Activate();
+            restoringAfterCapture = true;
+            try { Show(); }
+            finally { restoringAfterCapture = false; }
             await SendStateAsync();
         }
     }
 
-    public void QueueTreasureRecognition(string captureId)
-    {
-        if (string.IsNullOrWhiteSpace(captureId) || treasureOcrQueue.Contains(captureId)) return;
-        treasureOcrQueue.Enqueue(captureId);
-        _ = ProcessTreasureQueueAsync();
-        _ = SendStateAsync();
-    }
-
-    private async Task ProcessTreasureQueueAsync()
-    {
-        if (treasureOcrWorkerRunning) return;
-        treasureOcrWorkerRunning = true;
-        try
-        {
-            while (treasureOcrQueue.TryDequeue(out var id))
-            {
-                var captures = treasureStore.Load();
-                var capture = captures.SingleOrDefault(item => item.Id == id);
-                if (capture is null || !File.Exists(capture.ImagePath)) continue;
-                capture.Status = TreasureRecognitionStatus.Recognizing;
-                treasureStore.Save(captures);
-                await SendStateAsync();
-                try
-                {
-                    await treasureCaptureService.RecognizeCaptureAsync(capture);
-                }
-                catch (Exception ex)
-                {
-                    AppRuntimeLog.Error("Treasure OCR failed", ex);
-                    capture.Status = TreasureRecognitionStatus.Ambiguous;
-                    capture.RawText = "OCR error: " + ex.Message;
-                }
-                treasureStore.Save(captures);
-                await SendStateAsync();
-            }
-        }
-        finally
-        {
-            treasureOcrWorkerRunning = false;
-        }
-    }
+    private void OnTreasureQueueChanged() => _ = SendStateAsync();
 
     private async Task InitializeWebViewAsync()
     {
@@ -702,6 +659,9 @@ internal sealed class EditorForm : Form
             case "openSessionMap":
                 Process.Start(new ProcessStartInfo(SessionMapAddress(performanceSnapshot.MapName.ToLowerInvariant()) ?? "https://dayz-map.ru/") { UseShellExecute = true });
                 break;
+            case "previewWheel":
+                WheelPreviewRequested?.Invoke();
+                break;
             case "openRuntimeLog":
                 OpenFileLocation(AppRuntimeLog.FilePath);
                 break;
@@ -913,8 +873,9 @@ internal sealed class EditorForm : Form
                 if (capture is not null)
                 {
                     capture.Status = TreasureRecognitionStatus.Queued;
-                    treasureOcrQueue.Enqueue(capture.Id);
-                    _ = ProcessTreasureQueueAsync();
+                    treasureStore.Save(captures);
+                    treasureCaptureService.ResumeQueue();
+                    return;
                 }
                 break;
             case "clear":
@@ -1173,9 +1134,10 @@ internal sealed class EditorForm : Form
                 manualTasks = battlePassStore.LoadManualTasks()
             },
             account = new { user = account?.User, busy = accountActionName, emailCodeRequested = emailChallenge is not null, feedback = accountFeedback ?? account?.ConnectionError, connectionError = account?.ConnectionError },
-            treasures = new { captures = PrepareTreasureCapturesForView(), destination = account is null ? treasureMapBridge.GetSession() : account.Session is { } signedIn ? account.GetDestinations(signedIn.User.Id, includeOfflineMaps: true) : null, selecting = treasureCaptureInProgress, processing = treasureOcrWorkerRunning, sending = treasureSending, creatingProfile = treasureProfileCreating, queued = treasureOcrQueue.Count, feedback = account is null ? treasureMapBridge.GetDeliveryFeedback() ?? treasureFeedback : treasureFeedback },
+            treasures = new { captures = PrepareTreasureCapturesForView(), destination = account is null ? treasureMapBridge.GetSession() : account.Session is { } signedIn ? account.GetDestinations(signedIn.User.Id, includeOfflineMaps: true) : null, selecting = treasureCaptureInProgress, processing = treasureCaptureService.Processing, sending = treasureSending, creatingProfile = treasureProfileCreating, queued = treasureCaptureService.Queued, feedback = account is null ? treasureMapBridge.GetDeliveryFeedback() ?? treasureFeedback : treasureFeedback },
             playerPosition = new { settings = dayZSettings.PlayerPositionTracking, destination = playerPositionMapBridge.GetSession(), feedback = playerPositionMapBridge.GetFeedback(), diagnostics = playerPositionCaptureService.GetDiagnostics() },
             hotkeyErrors = config.HotkeyRegistrationErrors,
+            wheelDefaults = RadialSettings.Defaults(),
             monitors = MonitorInfo.GetAll().Select(monitor => new
             {
                 monitor.DeviceName,
@@ -1301,7 +1263,8 @@ internal sealed class EditorForm : Form
     {
         var spritePath = Path.Combine(AppContext.BaseDirectory, "assets", "marker-icons.svg");
         var sprite = File.Exists(spritePath) ? File.ReadAllText(spritePath) : "";
-        return EditorHtml.Replace("<!-- marker-icons -->", sprite, StringComparison.Ordinal);
+        return EditorHtml.Replace("/*marker-types*/[]", JsonSerializer.Serialize(MapMarkerType.All, new JsonSerializerOptions(JsonSerializerDefaults.Web)), StringComparison.Ordinal)
+            .Replace("<!-- marker-icons -->", sprite, StringComparison.Ordinal);
     }
 
     private const string EditorHtml = """
@@ -1855,6 +1818,13 @@ input[type="color"] {
 .compact-settings .compact-row :is(input[type="number"], input[type="text"], select) { height: 33px; }
 .compact-settings .compact-row input[type="number"] { width: 93px; }
 .compact-settings .compact-row input[type="color"] { width: 46px; height: 26px; }
+.bp-accent { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; margin-left: auto; }
+.bp-accent [data-bp-classic-accent]::before {
+  content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+  background: #ffa500; margin-right: 6px;
+}
+.compact-settings .compact-row .bp-accent input[type="text"] { width: 98px; font-family: Consolas, monospace; }
+.bp-accent input:invalid { border-color: var(--danger); }
 .position-profile-choices { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 16px; }
 .position-profile-choices label {
   display: inline-grid;
@@ -2132,9 +2102,7 @@ let playerPositionSettingsTimer = null;
 let treasureTypeMenuUp = false;
 let treasureMapMenuUp = false;
 let treasureProfileMenuUp = false;
-const treasureMarkerTypes = [
-  ["default", "⌖", "Обычный маркер", "#3498db"], ["cross", "×", "X", "#3498db"], ["home", "⌂", "Дом", "#e74c3c"], ["camp", "△", "Лагерь", "#27ae60"], ["safezone", "♢", "Безопасная зона", "#2ecc71"], ["blackmarket", "▣", "Чёрный рынок", "#34495e"], ["hospital", "+", "Госпиталь", "#e74c8c"], ["sniper", "⊙", "Снайпер", "#c0392b"], ["player", "♙", "Игрок", "#9b59b6"], ["flag", "⚑", "Флаг", "#d35400"], ["star", "☆", "Звезда", "#f1c40f"], ["car", "▰", "Авто", "#16a085"], ["parking", "P", "Парковка", "#7f8c8d"], ["heli", "✈", "Вертолёт", "#2980b9"], ["rail", "▤", "Железная дорога", "#8e44ad"], ["ship", "⚓", "Корабль", "#3498db"], ["scooter", "◉", "Скутер", "#1abc9c"], ["bank", "¤", "Банк", "#f39c12"], ["restaurant", "●", "Ресторан", "#e67e22"], ["post", "✉", "Почта", "#95a5a6"], ["castle", "♜", "Замок", "#7d3c98"], ["ranger-station", "♲", "Станция рейнджера", "#27ae60"], ["water", "♒", "Вода", "#3498db"], ["triangle", "▲", "Треугольник", "#e74c3c"], ["cow", "♧", "Корова", "#8b4513"], ["bear", "♛", "Медведь", "#2c3e50"], ["car-repair", "⚒", "Ремонт авто", "#d35400"], ["communications", "⌁", "Коммуникации", "#9b59b6"], ["roadblock", "▰", "Блокпост", "#c0392b"], ["stadium", "▭", "Стадион", "#f1c40f"], ["skull", "☠", "Череп", "#2c3e50"], ["rocket", "▲", "Ракета", "#e74c3c"], ["bbq", "♨", "BBQ", "#d35400"], ["ping", "●", "Пинг", "#2ecc71"], ["circle", "●", "Круг", "#3498db"]
-].map(([id, icon, name, color]) => ({ id, icon, name, color }));
+const treasureMarkerTypes = /*marker-types*/[];
 const treasureMarkerIcon = (type, color) => `<svg class="treasure-type-icon" style="color:${color}" viewBox="0 0 24 24" aria-hidden="true"><use href="#${type}"></use></svg>`;
 const playerPositionShapes = [
   ["triangle", "▲", "Треугольник"], ["circle", "●", "Круг"], ["square", "■", "Квадрат"], ["diamond", "◆", "Ромб"],
@@ -2240,6 +2208,7 @@ const navigation = [
   ] },
   { id: "application", icon: "application", label: "Настройки", tabs: [
     ["general", "Общие"],
+    ["wheel", "Колесо меток"],
     ["performance", "Пинг и FPS"],
     ["updates", "Обновление"]
   ] }
@@ -2578,6 +2547,7 @@ function renderEditor() {
   const sections = {
     overview: renderOverview,
     general: renderGeneral,
+    wheel: renderWheel,
     crosshair: renderCrosshair,
     image: renderImage,
     hotkeys: renderHotkeys,
@@ -2642,6 +2612,47 @@ function renderCrosshair() {
       ${slider("Толщина обводки", "OutlineThickness", 1, 10)}
       ${slider("Прозрачность обводки", "OutlineColor.A", 0, 255)}
       ${color("Цвет обводки", "OutlineColor")}`)}`;
+}
+
+function renderWheel() {
+  const wheel = state.config.Wheel;
+  const modes = [
+    ["mouse", "Движение мыши", "Сдвиньте мышь в сторону сектора. Камера в игре может повернуться."],
+    ["scroll", "Колёсико мыши", "Прокручивайте колесо для перехода между секторами. Игра тоже может реагировать на прокрутку."],
+    ["keys", "Клавиатура", "Выберите сектор цифрой 1–8 или NumPad 1–8. Ноль снимает выбор. Возможна активация быстрых слотов игры."],
+    ["focus", "Курсор с передачей фокуса", "Наведите курсор на сектор. Игра временно потеряет фокус и может свернуться. Лучше использовать окно без рамки."],
+  ];
+  const options = (values, current) => values.map(([value, name]) =>
+    `<option value="${escapeHtml(String(value))}" ${value === current ? "selected" : ""}>${escapeHtml(name)}</option>`).join("");
+  const markers = [...new Set([...state.wheelDefaults, ...treasureMarkerTypes.map(item => item.name)])];
+  const destination = state.treasures?.destination;
+  const targets = (destination?.Maps || []).map(map => {
+    const key = destination.SessionId + ":" + map.Id;
+    const profiles = destination.Profiles.filter(p => p.Writable && p.MapId === map.Id);
+    const choices = [["", profiles.length ? "Выберите профиль" : "Нет доступных профилей"], ...profiles.map(p => [p.Id, p.Name])];
+    return settingRow(escapeHtml(map.Name), `<select data-wheel-profile="${escapeHtml(key)}" ${profiles.length ? "" : "disabled"}>${options(choices, wheel.Profiles[key] || "")}</select>`);
+  }).join("");
+  const directions = ["↑","↗","→","↘","↓","↙","←","↖"];
+  return `<h2>Колесо меток</h2>
+    <p class="limit">При отпускании клавиши метка отправится на DayZ-Map.ru по последним координатам персонажа. Нужна позиция GPS не старше 5 секунд.</p>
+    ${settingRow("Включить в DayZ", `<input type="checkbox" data-wheel-enabled ${wheel.Enabled ? "checked" : ""}>`)}
+    <h3>Облачные профили по картам</h3>
+    ${!destination ? '<div class="actions"><button class="action" data-tab="account">Войти в аккаунт</button></div>' :
+      targets || '<p class="limit">Нет доступных карт. Проверьте подключение к аккаунту.</p>'}
+    <p class="limit">Карта определяется по серверу. Без выбранного профиля отправки нет. Метку увидят участники профиля, даже если ваша позиция видна только вам.</p>
+    <div class="actions"><button class="action" data-tab="player-position">Настроить GPS</button><button class="action" data-tab="treasures">Создать профиль в «Кладах»</button></div>
+    <h3>Управление</h3>
+    ${settingRow("Удерживать для выбора", `<select data-wheel-key>${options(Array.from({length:12}, (_,i) => [i+1, "F"+(i+1)]), wheel.Key)}</select>`)}
+    ${settingRow("Управление", `<select data-wheel-mode>${options(modes, wheel.Mode)}</select>`)}
+    <p class="limit">${modes.find(([id]) => id === wheel.Mode)[2]} Отпустите F${wheel.Key} для подтверждения. Esc отменяет выбор. Назначьте свободную в игре клавишу.</p>
+    <div class="actions"><button class="action primary" data-command="previewWheel">Проверить в Companion</button></div>
+    <p class="limit">Предпросмотр в Companion не отправляет метки. Выберите сектор и нажмите F${wheel.Key}.</p>
+    <h3>Секторы по часовой стрелке</h3>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px 18px">
+    ${wheel.Labels.map((name,i) => settingRow(`${i+1}  ${directions[i]}`,
+      `<select data-wheel-slot="${i}" aria-label="Сектор ${i+1}">${options(markers.map(m => [m,m]), name)}</select>`)).join("")}
+    </div>
+    <div class="actions"><button class="action" data-wheel-reset>Вернуть метки по умолчанию</button></div>`;
 }
 
 function renderGeneral() {
@@ -2781,7 +2792,7 @@ function refreshPerformanceStatus() {
     const value = data[key];
     if (element.hasAttribute("data-performance-note")) element.hidden = !value;
     element.textContent = key === "Fps" || key === "OnePercentLow" ? (Number.isFinite(value) ? Math.round(value).toString() : "—")
-      : key === "Ping" ? (Number.isFinite(value) ? `${Math.round(value)} мс` : "—")
+      : key === "Ping" ? (Number.isFinite(value) ? `${value < 1 ? "<1" : Math.round(value)} мс` : "—")
       : key === "FrameTime" || key === "Jitter" ? (Number.isFinite(value) ? `${value.toFixed(1)} мс` : "—")
       : value || "—";
   });
@@ -3224,6 +3235,7 @@ function renderBattlePass() {
   const bp = state.battlePass || { settings: {}, snapshot: { Tasks: [] } };
   const s = bp.settings;
   const tasks = bp.snapshot?.Tasks || [];
+  const accent = /^#[0-9a-f]{6}$/i.test(s.AccentColor) ? s.AccentColor : "#00E2ED";
   const updated = bp.snapshot?.UpdatedAt ? escapeHtml(new Date(bp.snapshot.UpdatedAt).toLocaleString()) : "";
   const monitors = [{ DeviceName: "", DisplayName: "Основной монитор" }, ...(state.monitors || [])];
   const monitorOptions = monitors.map(m => `<option value="${escapeHtml(m.DeviceName)}" ${m.DeviceName === (s.MonitorDeviceName || "") ? "selected" : ""}>${escapeHtml(m.DisplayName)}</option>`).join("");
@@ -3310,6 +3322,16 @@ function renderBattlePass() {
           ${taskNumber("Высота, px", "Height", 92, 850, 470)}
           ${taskNumber("Размер шрифта", "FontSize", 9, 28, 14)}
           ${taskNumber("Непрозрачность", "Opacity", 40, 255, 230)}
+          <div class="field compact-row">
+            <label for="bp-accent">Цвет акцента</label>
+            <div class="bp-accent">
+              <input id="bp-accent" type="color" value="${accent}" title="Выбрать цвет">
+              <input id="bp-hex" type="text" value="${accent}" required pattern="#?[0-9A-Fa-f]{6}" spellcheck="false"
+                aria-label="HEX-код цвета" title="Шесть шестнадцатеричных цифр, например #00E2ED">
+              <button class="action" data-bp-classic-accent title="Вернуть прежний цвет заданий #FFA500">Классический оранжевый</button>
+              <button class="action" data-bp-reset-accent title="Вернуть бирюзовый цвет">Сбросить</button>
+            </div>
+          </div>
           <div class="actions"><button class="action" data-command="resetBattlePassOverlayBounds">Сбросить положение и размер оверлея</button></div>`)}
         ${settingsDetails("tasks-diagnostics", "Зоны захвата и диагностика", `
           ${taskCheck("Сохранять отладочный снимок", "SaveDebugScreenshot")}
@@ -3603,6 +3625,31 @@ function bindEditorEvents() {
       updateDayZ(settings => settings[input.dataset.dayzNumber] = value);
     });
   });
+  const picker = document.getElementById("bp-accent");
+  const hex = document.getElementById("bp-hex");
+  if (picker && hex) {
+    const saveAccent = value => {
+      const color = "#" + value.replace(/^#/, "").toUpperCase();
+      hex.value = color;
+      picker.value = color;
+      if (state.battlePass.settings.AccentColor !== color)
+        updateBattlePass(settings => settings.AccentColor = color);
+    };
+    picker.addEventListener("input", () => { hex.value = picker.value.toUpperCase(); });
+    picker.addEventListener("change", () => saveAccent(picker.value));
+    hex.addEventListener("input", () => {
+      if (hex.validity.valid) picker.value = "#" + hex.value.replace(/^#/, "");
+    });
+    hex.addEventListener("change", () => {
+      if (hex.reportValidity()) saveAccent(hex.value);
+    });
+    hex.addEventListener("keydown", event => {
+      if (event.key === "Enter" && hex.reportValidity()) hex.blur();
+      if (event.key === "Escape") saveAccent(state.battlePass.settings.AccentColor);
+    });
+    document.querySelector("[data-bp-classic-accent]").addEventListener("click", () => saveAccent("#FFA500"));
+    document.querySelector("[data-bp-reset-accent]").addEventListener("click", () => saveAccent("#00E2ED"));
+  }
   document.querySelectorAll("[data-bp-check]").forEach(input => input.addEventListener("change", () => updateBattlePass(settings => settings[input.dataset.bpCheck] = input.checked)));
   document.querySelectorAll("[data-bp-scan-row]").forEach(row => {
     const section = row.dataset.bpScanRow;
@@ -3675,6 +3722,14 @@ function bindEditorEvents() {
   document.querySelectorAll("[data-bp-select]").forEach(input => input.addEventListener("change", () => updateBattlePass(settings => settings[input.dataset.bpSelect] = input.value || null)));
   document.querySelectorAll("[data-bp-number]").forEach(input => input.addEventListener("change", () => updateBattlePass(settings => settings[input.dataset.bpNumber] = Number(input.value))));
   document.querySelectorAll("[data-bp-percent]").forEach(input => input.addEventListener("change", () => updateBattlePass(settings => settings[input.dataset.bpPercent] = Number(input.value) / 100)));
+  document.querySelector("[data-wheel-enabled]")?.addEventListener("change", e => update(c => c.Wheel.Enabled = e.target.checked));
+  document.querySelectorAll("[data-wheel-profile]").forEach(input =>
+    input.addEventListener("change", () => update(c => c.Wheel.Profiles[input.dataset.wheelProfile] = input.value)));
+  document.querySelector("[data-wheel-key]")?.addEventListener("change", e => update(c => c.Wheel.Key = Number(e.target.value)));
+  document.querySelector("[data-wheel-mode]")?.addEventListener("change", e => update(c => c.Wheel.Mode = e.target.value));
+  document.querySelectorAll("[data-wheel-slot]").forEach(input =>
+    input.addEventListener("change", () => update(c => c.Wheel.Labels[Number(input.dataset.wheelSlot)] = input.value)));
+  document.querySelector("[data-wheel-reset]")?.addEventListener("click", () => update(c => c.Wheel.Labels = [...state.wheelDefaults]));
   document.querySelectorAll("[data-overlay-size]").forEach(input => {
     input.addEventListener("change", () => update(config => config.OverlayWindowSize = input.value));
   });

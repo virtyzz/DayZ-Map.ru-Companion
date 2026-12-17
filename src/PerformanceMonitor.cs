@@ -145,7 +145,6 @@ internal sealed class PerformanceMonitor : IDisposable
     {
         try
         {
-            var firstReply = queryClient is null;
             A2sReply? result = null;
             if (query is null)
             {
@@ -188,12 +187,16 @@ internal sealed class PerformanceMonitor : IDisposable
             {
                 queryClient ??= new A2sQueryClient(query, target.LocalAddress);
                 result = await queryClient.QueryAsync(token);
+                if (result.GamePort is { } port && port != target.Server.Port)
+                    throw new InvalidDataException("Ответ относится к другому игровому порту.");
             }
             token.ThrowIfCancellationRequested();
             failures = 0;
             var measuredAt = DateTimeOffset.UtcNow;
-            Snapshot = Snapshot with { Ping = firstReply ? null : result.Milliseconds,
-                Jitter = firstReply ? null : pingStatistics.Add(measuredAt, result.Milliseconds),
+            var ping = result.Milliseconds;
+            if (ping is null) pingStatistics.Clear();
+            Snapshot = Snapshot with { Ping = ping,
+                Jitter = ping is { } sample ? pingStatistics.Add(measuredAt, sample) : null,
                 Query = query!.ToString(), ServerName = result.Name, MapName = result.MapName, MapMeasuredAt = measuredAt,
                 PingStatus = result.Name + " · A2S_INFO · каждую секунду" };
         }

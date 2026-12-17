@@ -12,7 +12,7 @@ internal static class TesseractOcr
     private static readonly string LanguageDirectory = Path.Combine(RuntimeDirectory, "tessdata");
     private const string UnavailableMessage = "Встроенный OCR недоступен. Переустановите Companion.";
 
-    public static async Task<string?> RunAsync(string imagePath, CancellationToken cancellationToken, int segmentation = 6)
+    public static async Task<string?> RunAsync(string imagePath, CancellationToken cancellationToken, int segmentation = 6, bool background = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var start = new ProcessStartInfo(ExecutablePath)
@@ -25,6 +25,7 @@ internal static class TesseractOcr
             StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true
         };
+        if (background) start.Environment["OMP_THREAD_LIMIT"] = "1";
         foreach (var argument in new[]
         {
             imagePath, "stdout", "--tessdata-dir", LanguageDirectory, "-l", "rus+eng", "--psm",
@@ -43,6 +44,11 @@ internal static class TesseractOcr
             throw new DayZCompanionException(UnavailableMessage);
         }
 
+        if (background)
+        {
+            try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
+            catch (Exception ex) when (ex is Win32Exception or InvalidOperationException) { }
+        }
         var output = process.StandardOutput.ReadToEndAsync(cancellationToken);
         var error = process.StandardError.ReadToEndAsync(cancellationToken);
         try

@@ -11,9 +11,10 @@ internal sealed class PlayerPositionCaptureService : IDisposable
 {
     private readonly WindowGraphicsCapture.PersistentCapture capture = new();
     private volatile bool tracking;
+    public void ReleaseSession() => capture.Stop();
     public void SetTrackingEnabled(bool enabled) { tracking = enabled; if (!enabled) capture.Stop(); }
     public void Dispose() => capture.Dispose();
-    private static readonly Regex StrictPosition = new(@"^\s*(?:x\s*[:=]?\s*)?(?<x>\d{1,6})\s+\s*(?:y\s*[:=]?\s*)?(?<y>\d{1,6})\s+\s*(?:z\s*[:=]?\s*)?(?<z>\d{1,6})\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex StrictPosition = new(@"^\s*(?:x\s*[:=]?\s*)?(?<x>\d{1,6})\s+\s*(?:y\s*[:=]?\s*)?(?<y>-?\d{1,6})\s+\s*(?:z\s*[:=]?\s*)?(?<z>\d{1,6})\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private readonly object diagnosticsSync = new();
     private readonly string diagnosticsDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DayZMarkerCompanion", "player-position-diagnostics");
     private PlayerPositionDiagnostics? diagnostics;
@@ -66,7 +67,7 @@ internal sealed class PlayerPositionCaptureService : IDisposable
         {
             using var prepared = PrepareHighContrast(image);
             prepared.Save(temporary, ImageFormat.Png);
-            var raw = await TesseractOcr.RunAsync(temporary, cancellationToken) ?? "";
+            var raw = await TesseractOcr.RunAsync(temporary, cancellationToken, background: true) ?? "";
             var result = Parse(raw, map);
             if (result.Position is not null)
             {
@@ -76,13 +77,13 @@ internal sealed class PlayerPositionCaptureService : IDisposable
 
             // The HUD is a single line. Raw-line segmentation can recover digits
             // that block segmentation misreads, such as a 7 reported as '/'.
-            var rawLine = await TesseractOcr.RunAsync(temporary, cancellationToken, segmentation: 13) ?? "";
+            var rawLine = await TesseractOcr.RunAsync(temporary, cancellationToken, segmentation: 13, background: true) ?? "";
             result = Parse(rawLine, map);
             if (result.Position is null)
             {
                 using var fallback = PrepareFallback(image);
                 fallback.Save(fallbackTemporary, ImageFormat.Png);
-                var fallbackRaw = await TesseractOcr.RunAsync(fallbackTemporary, cancellationToken) ?? "";
+                var fallbackRaw = await TesseractOcr.RunAsync(fallbackTemporary, cancellationToken, background: true) ?? "";
                 var fallbackResult = Parse(fallbackRaw, map);
                 result = fallbackResult.Position is not null
                     ? fallbackResult

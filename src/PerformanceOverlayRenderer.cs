@@ -22,7 +22,7 @@ internal static class PerformanceOverlayRenderer
         static string Number(double? number, string format) => number?.ToString(format, Culture) ?? "—";
         var result = new List<Metric>();
         if (s.ShowFps) result.Add(new("FPS  " + Number(value.Fps, "0"), s.GetMetricColor(value.Fps, true)));
-        if (s.ShowPing) result.Add(new("Пинг  " + Number(value.Ping, "0") + " мс", s.GetMetricColor(value.Ping, false)));
+        if (s.ShowPing) result.Add(new("Пинг  " + (value.Ping is < 1 ? "<1" : Number(value.Ping, "0")) + " мс", s.GetMetricColor(value.Ping, false)));
         if (s.ShowFrameTime) result.Add(new("Кадр  " + Number(value.FrameTime, "0.0") + " мс", s.TextColor));
         if (s.ShowOnePercentLow) result.Add(new("1% low  " + Number(value.OnePercentLow, "0"), s.GetMetricColor(value.OnePercentLow, true)));
         if (s.ShowJitter) result.Add(new("Jitter  " + Number(value.Jitter, "0.0") + " мс", s.TextColor));

@@ -19,6 +19,7 @@ internal sealed class AppConfig
     public bool ScanBattlePassHotkeyResetApplied { get; set; }
     public List<CrosshairProfile> Profiles { get; set; } = [CrosshairProfile.Default()];
     public HotkeyBindings Hotkeys { get; set; } = new();
+    public RadialSettings Wheel { get; set; } = new();
 
     [JsonIgnore]
     public Dictionary<string, string> HotkeyRegistrationErrors { get; set; } = [];
@@ -48,6 +49,8 @@ internal sealed class AppConfig
 
         Hotkeys ??= new HotkeyBindings();
         Hotkeys.Normalize();
+        Wheel ??= new();
+        Wheel.Normalize();
         if (!ScanBattlePassHotkeyResetApplied)
         {
             Hotkeys.ScanBattlePass = HotkeyBindings.DefaultScanBattlePass();
@@ -111,6 +114,7 @@ internal sealed class AppConfig
         ScanBattlePassHotkeyResetApplied = ScanBattlePassHotkeyResetApplied,
         Profiles = Profiles.Select(profile => profile.Clone()).ToList(),
         Hotkeys = Hotkeys.Clone(),
+        Wheel = Wheel.Clone(),
         HotkeyRegistrationErrors = new Dictionary<string, string>(HotkeyRegistrationErrors)
     };
 

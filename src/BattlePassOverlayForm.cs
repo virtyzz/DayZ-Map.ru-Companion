@@ -8,16 +8,40 @@ namespace CrosshairMarker;
 internal sealed class BattlePassOverlayForm : Form
 {
     private readonly OverlayWindowWatchdog watchdog;
-    private readonly System.Windows.Forms.Timer visibilityTimer = new() { Interval = 250 };
+    private readonly System.Windows.Forms.Timer visibilityTimer = new() { Interval = 100 };
     private readonly Func<GameWindowState?> getGameWindow;
+    private readonly Func<IntPtr> getForegroundWindow;
     private const int WmNcHitTest = 0x0084;
     private const int WmMouseActivate = 0x0021;
     private const int CollapsedHeight = 52;
     private const int WsExNoActivate = 0x08000000;
     private const int WsExToolWindow = 0x00000080;
-    private static readonly Color ScanText = Color.FromArgb(255, 202, 132);
-    private static readonly Color ScanFill = Color.FromArgb(48, 34, 20);
-    private static readonly Color ScanBorder = Color.FromArgb(112, 78, 40);
+    // Match the editor's :root palette.
+    private static readonly Color Canvas = Color.FromArgb(20, 24, 27);
+    private static readonly Color Surface = Color.FromArgb(28, 33, 37);
+    private static readonly Color Line = Color.FromArgb(60, 71, 78);
+    private static readonly Color MainText = Color.FromArgb(242, 245, 246);
+    private Color Accent { get; set; }
+    private Color AccentText { get; set; }
+    private Color ScanFill { get; set; }
+    private Color ScanBorder { get; set; }
+
+    private void ApplyAccent()
+    {
+        Accent = ColorTranslator.FromHtml(settings.AccentColor);
+        // Keep dark selections legible against the dark panels.
+        AccentText = (Accent.R * 299 + Accent.G * 587 + Accent.B * 114) < 125000
+            ? Blend(Accent, Color.White, 55) : Accent;
+        ScanFill = Blend(Canvas, Accent, 16);
+        ScanBorder = Blend(Line, AccentText, 32);
+
+        static Color Blend(Color from, Color to, int percent)
+        {
+            int Mix(int a, int b) => (a * (100 - percent) + b * percent) / 100;
+            return Color.FromArgb(Mix(from.R, to.R), Mix(from.G, to.G), Mix(from.B, to.B));
+        }
+    }
+
     private static readonly IntPtr MaNoActivate = new(3);
     private static readonly IntPtr HtClient = new(1);
     private BattlePassSettings settings = new();
@@ -89,24 +113,28 @@ internal sealed class BattlePassOverlayForm : Form
         (!BoundToGame || WindowFromPoint(point) == Handle);
 
     [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
     private static extern IntPtr WindowFromPoint(Point point);
 
-    public BattlePassOverlayForm(Func<GameWindowState?>? getGameWindow = null)
+    public BattlePassOverlayForm(Func<GameWindowState?>? getGameWindow = null, Func<IntPtr>? getForegroundWindow = null)
     {
         this.getGameWindow = getGameWindow ?? GameWindowActivity.GetVisibleDayZWindow;
+        this.getForegroundWindow = getForegroundWindow ?? GetForegroundWindow;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
         DoubleBuffered = true;
         ResizeRedraw = true;
-        BackColor = Color.Black;
+        BackColor = Canvas;
         Opacity = .9;
         MouseDown += OnMouseDown;
         MouseMove += OnMouseMove;
         MouseUp += OnMouseUp;
         MouseWheel += (_, e) => ScrollBy(-Math.Sign(e.Delta) * 42);
-        watchdog = new OverlayWindowWatchdog(this, () => Invalidate(true), () => !BoundToGame);
+        watchdog = new OverlayWindowWatchdog(this, () => Invalidate(true), () => !settings.ShowOnlyInGame);
         visibilityTimer.Tick += (_, _) => RefreshVisibility();
     }
 
@@ -121,7 +149,7 @@ internal sealed class BattlePassOverlayForm : Form
         base.Dispose(disposing);
     }
 
-    protected override bool ShowWithoutActivation => !editing;
+    protected override bool ShowWithoutActivation => !editing || settings.ShowOnlyInGame;
 
     protected override CreateParams CreateParams
     {
@@ -137,6 +165,7 @@ internal sealed class BattlePassOverlayForm : Form
     public void Apply(BattlePassSettings next, BattlePassSnapshot nextSnapshot, IEnumerable<ManualTask>? nextManualTasks = null)
     {
         settings = next.Clone(); settings.Normalize(); snapshot = nextSnapshot;
+        ApplyAccent();
         if (nextManualTasks is not null)
         {
             foreach (var editors in manualEditors.Values) editors.Dispose();
@@ -146,12 +175,14 @@ internal sealed class BattlePassOverlayForm : Form
         SetEditing(settings.OverlayEditingEnabled);
         Opacity = settings.Opacity / 255d;
         RefreshVisibilityPolicy();
-        Invalidate();
+        Invalidate(true);
     }
 
     private void SetEditing(bool value)
     {
         if (editing == value) return;
+        // Recreating a visible WinForms handle can activate it over the game.
+        if (Visible && settings.ShowOnlyInGame) Hide();
         editing = value;
         Cursor = Cursors.Default;
         if (IsHandleCreated) RecreateHandle();
@@ -173,7 +204,7 @@ internal sealed class BattlePassOverlayForm : Form
     private void RefreshVisibilityPolicy()
     {
         if (IsDisposed) return;
-        visibilityTimer.Enabled = visibilitySuspensions == 0 && settings.OverlayVisible && BoundToGame;
+        visibilityTimer.Enabled = visibilitySuspensions == 0 && settings.OverlayVisible && settings.ShowOnlyInGame;
         RefreshVisibility();
     }
 
@@ -186,13 +217,15 @@ internal sealed class BattlePassOverlayForm : Form
         }
 
         var game = settings.ShowOnlyInGame ? getGameWindow() : null;
-        if (BoundToGame && game is null)
+        if (settings.ShowOnlyInGame && (game is null || !HasGameFocus(game.Handle)))
         {
+            dragging = resizing = scrolling = false;
             Hide();
             return;
         }
 
-        var topmost = !BoundToGame || GameWindowActivity.IsTopmost(game!.Handle);
+        if (editing && (dragging || resizing)) return;
+        var topmost = game is null || GameWindowActivity.IsTopmost(game.Handle);
         if (TopMost != topmost) TopMost = topmost;
         placementArea = game?.ClientBounds ?? MonitorInfo.ResolveScreen(settings.MonitorDeviceName).Bounds;
         var width = settings.Width;
@@ -210,29 +243,57 @@ internal sealed class BattlePassOverlayForm : Form
         if (Bounds != bounds) Bounds = bounds;
         if (!BoundToGame) ConstrainToVirtualDesktop();
         if (!Visible) Show();
-        if (BoundToGame && !GameWindowActivity.PlaceAboveGame(this, game!)) Hide();
+        if (game is not null && getForegroundWindow() == game.Handle && !GameWindowActivity.PlaceAboveGame(this, game)) Hide();
+    }
+
+    private bool HasGameFocus(IntPtr game)
+    {
+        var active = getForegroundWindow();
+        // Keep the controls usable when a click transfers focus from DayZ.
+        return active == game || (Visible && (active == Handle ||
+            (scanPageMenu is { Visible: true } && active == scanPageMenu.Handle)));
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        e.Graphics.Clear(Color.Black);
-        using var background = new SolidBrush(Color.FromArgb(218, 14, 16, 18));
-        e.Graphics.FillRectangle(background, ClientRectangle);
-        if (editing) using (var pen = new Pen(Color.FromArgb(255, 255, 142, 0), 2)) e.Graphics.DrawRectangle(pen, 1, 1, Width - 3, Height - 3);
+        var g = e.Graphics;
+        g.Clear(Canvas);
+        using var panel = new SolidBrush(Surface);
+        using var accent = new SolidBrush(AccentText);
+        using var accentFill = new SolidBrush(Accent);
+        using var muted = new SolidBrush(Color.FromArgb(183, 193, 198));
+        using var success = new SolidBrush(Color.FromArgb(119, 214, 164));
+        using var track = new SolidBrush(Line);
+        using var outline = new Pen(editing ? accent.Color : track.Color, editing ? 2 : 1);
+        g.FillRectangle(panel, 0, 0, Width, settings.OverlayCollapsed ? Height : 55);
+        g.FillRectangle(accentFill, 0, 0, 4, settings.OverlayCollapsed ? Height : 55);
+        g.DrawRectangle(outline, 0, 0, Width - 1, Height - 1);
 
         taskBounds.Clear();
         actionBounds.Clear();
         var tasks = FilteredTasks().ToList();
-        using var titleFont = new Font("Segoe UI", settings.FontSize + 2, FontStyle.Bold);
+        const string heading = "Отслеживание заданий";
+        using var text = new SolidBrush(MainText);
+        using var titleFont = new Font("Segoe UI", Math.Clamp((Width - 64) / 12f, 12f, 18f), FontStyle.Bold, GraphicsUnit.Pixel);
         using var taskFont = new Font("Segoe UI", settings.FontSize, FontStyle.Regular);
-        using var smallFont = new Font("Segoe UI", Math.Max(9, settings.FontSize - 2), FontStyle.Regular);
-        e.Graphics.DrawString("BATTLE PASS", titleFont, Brushes.Orange, 14, 10);
-        var titleWidth = (int)Math.Ceiling(e.Graphics.MeasureString("BATTLE PASS", titleFont).Width);
-        var collapseButton = new Rectangle(14 + titleWidth + 4, 10, 24, settings.FontSize + 10);
+        using var smallFont = new Font("Segoe UI", Math.Clamp(settings.FontSize - 2, 9, 12), GraphicsUnit.Point);
+        using var groupFont = new Font("Segoe UI", 15, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var syncFont = new Font("Segoe UI", 13, GraphicsUnit.Pixel);
+        using var singleLine = new StringFormat { Trimming = StringTrimming.EllipsisCharacter,
+            FormatFlags = StringFormatFlags.NoWrap, LineAlignment = StringAlignment.Center };
+        using var right = new StringFormat(singleLine) { Alignment = StringAlignment.Far };
+        var collapseButton = new Rectangle(Width - 46, settings.OverlayCollapsed ? 10 : 11, 32, 32);
         actionBounds["toggle:overlay"] = collapseButton;
-        e.Graphics.DrawString(settings.OverlayCollapsed ? "▶" : "▼", titleFont, Brushes.Orange, collapseButton.Left, collapseButton.Top);
+        var titleArea = new Rectangle(14, settings.OverlayCollapsed ? 0 : 3, collapseButton.Left - 14,
+            settings.OverlayCollapsed ? Height : 26);
+        g.DrawString(heading, titleFont, text, titleArea, singleLine);
+        var cx = collapseButton.Left + 16;
+        var cy = collapseButton.Top + 16;
+        using var arrow = new Pen(accent.Color, 2.2f) { LineJoin = LineJoin.Round };
+        var dy = settings.OverlayCollapsed ? 3 : -3;
+        g.DrawLines(arrow, new Point[] { new(cx - 6, cy - dy), new(cx, cy + dy), new(cx + 6, cy - dy) });
         if (settings.OverlayCollapsed)
         {
             scrollOffset = 0;
@@ -242,7 +303,10 @@ internal sealed class BattlePassOverlayForm : Form
             return;
         }
         var sync = snapshot.UpdatedAt.HasValue ? $"обновлено {snapshot.UpdatedAt.Value.LocalDateTime:HH:mm}" : "нет синхронизации";
-        e.Graphics.DrawString(sync, smallFont, Brushes.LightGray, 16, 38);
+        g.DrawString(sync, syncFont, muted, 14, 29);
+        if (Width >= 310)
+            g.DrawString($"В списке: {tasks.Count + manualTasks.Count}", syncFont, accent,
+                new Rectangle(156, 27, Width - 206, 22), right);
 
         // The title area is fixed.  Only the task list below it is scrollable;
         // without a clip, rows scrolled above the viewport are painted over
@@ -254,8 +318,12 @@ internal sealed class BattlePassOverlayForm : Form
         y = DrawGroup("weekly", BattlePassSection.Weekly, settings.WeeklyCollapsed);
         y = DrawGroup("seasonal", BattlePassSection.Seasonal, settings.SeasonalCollapsed);
         y = DrawManualTasksGroup();
+        if (tasks.Count == 0 && manualTasks.Count == 0)
+        {
+            g.DrawString("Нет подходящих заданий", syncFont, muted, 14, y);
+            y += 24;
+        }
         contentHeight = y + scrollOffset + 10;
-        if (tasks.Count == 0) e.Graphics.DrawString("Нет подходящих заданий", taskFont, Brushes.LightGray, 14, y);
         e.Graphics.Restore(contentClip);
         DrawScrollBar(e.Graphics);
 
@@ -263,22 +331,22 @@ internal sealed class BattlePassOverlayForm : Form
         {
             const int inset = 14;
             const int gap = 6;
-            var lineHeight = settings.FontSize + 18;
+            var lineHeight = Math.Max(32, smallFont.Height + 12);
             var count = settings.PageCount(section);
-            var label = (collapsed ? "▶ " : "▼ ") + BattlePassPage.SectionName(section).ToUpperInvariant();
+            var label = (collapsed ? "▶ " : "▼ ") + BattlePassPage.SectionName(section);
             var numberedWidth = Math.Max(58, (int)Math.Ceiling(e.Graphics.MeasureString($"Скан {count}", smallFont).Width) + 10);
             var numberedRowWidth = count * numberedWidth + (count - 1) * gap;
             var inline = count > 1 && numberedRowWidth <= Width - 2 * inset;
             var buttonsWidth = inline ? numberedRowWidth : Math.Max(70, (int)Math.Ceiling(e.Graphics.MeasureString("Скан ▾", smallFont).Width) + 10);
             var buttonX = Width - inset - buttonsWidth;
-            var labelWidth = (int)Math.Ceiling(e.Graphics.MeasureString(label, taskFont).Width);
-            var ownRow = inline && inset + labelWidth + gap > buttonX;
+            var labelWidth = (int)Math.Ceiling(e.Graphics.MeasureString(label, groupFont).Width);
+            var ownRow = inset + labelWidth + gap > buttonX;
             var headerRight = ownRow ? Width - inset : buttonX - gap;
             var header = new Rectangle(inset, y, Math.Max(1, headerRight - inset), lineHeight);
             actionBounds["toggle:" + key] = header;
-            using (var format = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
-                e.Graphics.DrawString(label, taskFont, Brushes.Orange, header, format);
-            var buttonY = ownRow ? y + lineHeight : y;
+            g.FillRectangle(panel, 7, y, Width - 19, lineHeight * (ownRow ? 2 : 1));
+            g.DrawString(label, groupFont, accent, header, singleLine);
+            var buttonY = (ownRow ? y + lineHeight : y) + 2;
             if (inline)
             {
                 for (var number = 1; number <= count; number++)
@@ -295,67 +363,79 @@ internal sealed class BattlePassOverlayForm : Form
                 var action = count == 1 ? $"scan:{new BattlePassPage(section, 1)}" : $"scan:menu:{section}";
                 DrawScanButton(e.Graphics, smallFont, button, count == 1 ? "Скан" : "Скан ▾", action);
             }
-            y = buttonY + lineHeight;
+            y = buttonY + lineHeight + 4;
             if (collapsed) return y;
             foreach (var task in tasks.Where(task => task.Page.Section == section))
             {
-                var color = task.Completed ? Color.FromArgb(90, 220, 125) : Color.White;
-                using var brush = new SolidBrush(color);
-                e.Graphics.DrawString(task.Title, taskFont, brush, new RectangleF(14, y, Width - 92, settings.FontSize * 2.2f));
-                e.Graphics.DrawString(task.ProgressText, taskFont, brush, Width - 74, y);
+                var start = y;
+                y += DrawTaskLine(task.Title, task.ProgressText, task.Completed, Width - 14);
                 var descriptionHeight = 0;
                 if (settings.ShowTaskDescriptions && task.DescriptionExpanded && !string.IsNullOrWhiteSpace(task.Description))
                 {
-                    descriptionHeight = (int)Math.Ceiling(e.Graphics.MeasureString(task.Description, smallFont, Width - 28).Height) + 3;
-                    e.Graphics.DrawString(task.Description, smallFont, Brushes.LightGray, new RectangleF(14, y + settings.FontSize * 2, Width - 28, descriptionHeight));
+                    descriptionHeight = (int)Math.Ceiling(g.MeasureString(task.Description, smallFont, Width - 28).Height) + 3;
+                    g.DrawString(task.Description, smallFont, muted, new RectangleF(14, y, Width - 28, descriptionHeight));
                 }
-                var bar = new Rectangle(14, y + settings.FontSize * 2 + descriptionHeight + 3, Width - 28, 5);
-                using var track = new SolidBrush(Color.FromArgb(90, 140, 140, 140)); using var fill = new SolidBrush(task.Completed ? Color.LimeGreen : Color.Orange);
-                e.Graphics.FillRectangle(track, bar); if (task.Target > 0) e.Graphics.FillRectangle(fill, bar.Left, bar.Top, (int)Math.Round(bar.Width * Math.Clamp(task.Current / (double)task.Target, 0, 1)), bar.Height);
-                var rowHeight = settings.FontSize * 2 + descriptionHeight + 20; taskBounds[task.Id] = new Rectangle(0, y, Width, rowHeight); y += rowHeight;
+                y += descriptionHeight + 5;
+                DrawProgress(task.Current, task.Target, task.Completed, y);
+                y += 15;
+                taskBounds[task.Id] = new Rectangle(0, start, Width, y - start);
             }
             return y;
         }
 
+        int DrawTaskLine(string title, string progress, bool completed, int end)
+        {
+            var width = Math.Max(1, end - 14);
+            var valueWidth = (int)Math.Ceiling(g.MeasureString(progress, smallFont).Width) + 4;
+            var stacked = width - valueWidth < Math.Max(90, taskFont.Height * 4);
+            var textWidth = stacked ? width : width - valueWidth - 6;
+            var height = Math.Max(taskFont.Height, (int)Math.Ceiling(g.MeasureString(title, taskFont, textWidth).Height));
+            g.DrawString(title, taskFont, completed ? success : text, new Rectangle(14, y, textWidth, height));
+            var value = new Rectangle(14, stacked ? y + height : y, width, stacked ? smallFont.Height : taskFont.Height);
+            g.DrawString(progress, smallFont, completed ? success : accent, value, right);
+            return height + (stacked ? smallFont.Height : 0);
+        }
+
+        void DrawProgress(int current, int target, bool completed, int top)
+        {
+            var ratio = target > 0 ? Math.Clamp(current / (double)target, 0, 1) : 0;
+            g.FillRectangle(track, 14, top, Width - 28, 4);
+            g.FillRectangle(completed ? success : accentFill, 14, top, (int)Math.Round((Width - 28) * ratio), 4);
+        }
+
         int DrawManualTasksGroup()
         {
-            var button = new Rectangle(Width - 84, y, 70, settings.FontSize + 10);
-            var header = new Rectangle(10, y, Math.Max(40, button.Left - 16), settings.FontSize + 14);
+            var buttonWidth = (int)Math.Ceiling(g.MeasureString("Добавить", smallFont).Width) + 12;
+            var lineHeight = Math.Max(32, smallFont.Height + 12);
+            var button = new Rectangle(Width - 14 - buttonWidth, y + 2, buttonWidth, lineHeight - 4);
+            var stacked = button.Left < 160;
+            if (stacked) button.Y += lineHeight;
+            var header = new Rectangle(14, y, stacked ? Width - 28 : button.Left - 18, lineHeight);
             actionBounds["toggle:manual"] = header;
-            actionBounds["manual:add"] = button;
-            e.Graphics.DrawString((manualTasksCollapsed ? "▶ " : "▼ ") + "СПИСОК ЛИЧНЫХ ЗАДАЧ", taskFont, Brushes.Orange, 14, y);
-            using (var buttonBrush = new SolidBrush(Color.FromArgb(210, 80, 50, 5))) e.Graphics.FillRectangle(buttonBrush, button);
-            e.Graphics.DrawString("Добавить", smallFont, Brushes.Orange, button.Left + 4, button.Top + 2);
-            y += settings.FontSize + 18;
+            g.FillRectangle(panel, 7, y, Width - 19, stacked ? lineHeight * 2 : lineHeight);
+            g.DrawString((manualTasksCollapsed ? "▶ " : "▼ ") + "Личные задачи", groupFont, accent, header, singleLine);
+            DrawScanButton(g, smallFont, button, "Добавить", "manual:add");
+            y = button.Bottom + 8;
             var visibleEditors = new HashSet<string>();
             if (!manualTasksCollapsed)
             {
                 foreach (var task in manualTasks.ToList())
                 {
-                    // The row uses the same 14px right inset as every Scan/
-                    // Add button above it, with 6px gaps between controls.
-                    var title = new Rectangle(14, y, Math.Max(90, Width - 200), 23);
-                    var current = new Rectangle(Width - 180, y, 42, 23);
-                    var target = new Rectangle(Width - 132, y, 42, 23);
-                    var save = new Rectangle(Width - 84, y, 32, 23);
-                    var delete = new Rectangle(Width - 46, y, 32, 23);
-                    var rowVisible = y >= 60 && y + 52 <= Height;
+                    var compact = Width < 290;
+                    var done = task.Target > 0 && task.Current >= task.Target;
+                    var textHeight = task.IsEditing ? 24 : DrawTaskLine(task.Title, $"{task.Current}/{task.Target}", done, compact ? Width - 14 : Width - 90);
+                    var controlsY = compact ? y + textHeight + 4 : y;
+                    var title = new Rectangle(14, y, compact ? Width - 28 : Width - 200, 23);
+                    var current = new Rectangle(Width - 180, controlsY, 42, 23);
+                    var target = new Rectangle(Width - 132, controlsY, 42, 23);
+                    var save = new Rectangle(Width - 84, controlsY, 32, 23);
+                    var delete = new Rectangle(Width - 46, controlsY, 32, 23);
+                    var rowVisible = (task.IsEditing ? y : controlsY) >= 60 && controlsY + 23 <= Height;
                     EnsureManualEditors(task, title, current, target, save, delete, rowVisible);
                     visibleEditors.Add(task.Id);
-                    if (!task.IsEditing)
-                    {
-                        var color = task.Target > 0 && task.Current >= task.Target ? Color.FromArgb(90, 220, 125) : Color.White;
-                        using var brush = new SolidBrush(color);
-                        e.Graphics.DrawString(task.Title, taskFont, brush, new RectangleF(14, y, Width - 126, settings.FontSize * 2.2f));
-                        e.Graphics.DrawString($"{task.Current}/{task.Target}", taskFont, brush, Width - 158, y);
-                    }
-                    var ratio = task.Target > 0 ? Math.Clamp(task.Current / (double)task.Target, 0, 1) : 0;
-                    var bar = new Rectangle(14, y + 31, Width - 28, 5);
-                    using var track = new SolidBrush(Color.FromArgb(90, 140, 140, 140));
-                    using var fill = new SolidBrush(task.Target > 0 && task.Current >= task.Target ? Color.LimeGreen : Color.Orange);
-                    e.Graphics.FillRectangle(track, bar);
-                    e.Graphics.FillRectangle(fill, bar.Left, bar.Top, (int)Math.Round(bar.Width * ratio), bar.Height);
-                    y += 50;
+                    y = Math.Max(controlsY + 24, y + textHeight);
+                    DrawProgress(task.Current, task.Target, done, y + 5);
+                    y += 20;
                 }
             }
             HideUnusedManualEditors(visibleEditors);
@@ -368,7 +448,7 @@ internal sealed class BattlePassOverlayForm : Form
         actionBounds[action] = button;
         using var fill = new SolidBrush(ScanFill);
         using var border = new Pen(ScanBorder);
-        using var text = new SolidBrush(ScanText);
+        using var text = new SolidBrush(AccentText);
         using var format = new StringFormat
         {
             Alignment = StringAlignment.Center,
@@ -386,22 +466,20 @@ internal sealed class BattlePassOverlayForm : Form
         .Where(task => settings.ShowCompleted || !task.Completed)
         .OrderBy(task => task.Page.Section).ThenBy(task => task.Page.Number).ThenBy(task => task.Slot);
 
-    private int CalculateHeight()
-    {
-        var rows = FilteredTasks().ToList();
-        var descriptions = settings.ShowTaskDescriptions ? rows.Where(task => task.DescriptionExpanded && !string.IsNullOrWhiteSpace(task.Description)).Sum(DescriptionHeight) : 0;
-        return Math.Clamp(68 + Math.Max(1, rows.Count) * (settings.FontSize * 2 + 20) + descriptions, 92, 850);
-    }
-
     private void EnsureManualEditors(ManualTask task, Rectangle title, Rectangle current, Rectangle target, Rectangle save, Rectangle delete, bool visible)
     {
         if (!manualEditors.TryGetValue(task.Id, out var editors))
         {
-            var titleBox = new TextBox { BorderStyle = BorderStyle.FixedSingle };
-            var currentBox = new TextBox { BorderStyle = BorderStyle.FixedSingle, TextAlign = HorizontalAlignment.Center };
-            var targetBox = new TextBox { BorderStyle = BorderStyle.FixedSingle, TextAlign = HorizontalAlignment.Center };
-            var saveButton = new OverlayIconButton { FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = false };
-            var deleteButton = new OverlayIconButton { Kind = ManualTaskButtonKind.Delete, FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = false };
+            static TextBox Field(HorizontalAlignment align) => new()
+            {
+                BorderStyle = BorderStyle.FixedSingle, TextAlign = align,
+                BackColor = Color.FromArgb(40, 48, 55), ForeColor = MainText
+            };
+            var titleBox = Field(HorizontalAlignment.Left);
+            var currentBox = Field(HorizontalAlignment.Center);
+            var targetBox = Field(HorizontalAlignment.Center);
+            var saveButton = new OverlayIconButton(this) { FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = false };
+            var deleteButton = new OverlayIconButton(this) { Kind = ManualTaskButtonKind.Delete, FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = false };
             editors = new ManualTaskEditors(titleBox, currentBox, targetBox, saveButton, deleteButton);
             manualEditors[task.Id] = editors;
             Controls.AddRange([titleBox, currentBox, targetBox, saveButton, deleteButton]);
@@ -480,15 +558,15 @@ internal sealed class BattlePassOverlayForm : Form
 
     private enum ManualTaskButtonKind { Save, Edit, Delete }
 
-    private sealed class OverlayIconButton : Button
+    private sealed class OverlayIconButton(BattlePassOverlayForm overlay) : Button
     {
         public ManualTaskButtonKind Kind { get; set; } = ManualTaskButtonKind.Save;
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            e.Graphics.Clear(Color.FromArgb(210, 24, 28, 31));
-            using var border = new Pen(Color.FromArgb(185, 255, 142, 0));
-            using var icon = new Pen(Color.Orange, 2) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            e.Graphics.Clear(overlay.ScanFill);
+            using var border = new Pen(overlay.ScanBorder);
+            using var icon = new Pen(overlay.AccentText, 2) { StartCap = LineCap.Round, EndCap = LineCap.Round };
             e.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
             var area = new Rectangle(7, 4, Math.Max(1, Width - 14), Math.Max(1, Height - 8));
             switch (Kind)
@@ -605,7 +683,8 @@ internal sealed class BattlePassOverlayForm : Form
         ? null
         : FilteredTasks().FirstOrDefault(task => taskBounds.TryGetValue(task.Id, out var bounds) && bounds.Contains(point));
 
-    private string? HitTestAction(Point point) => actionBounds.FirstOrDefault(item => item.Value.Contains(point)).Key;
+    private string? HitTestAction(Point point) => actionBounds.FirstOrDefault(item =>
+        (point.Y >= 60 || item.Key == "toggle:overlay") && item.Value.Contains(point)).Key;
 
     private ResizeEdges HitTestResizeEdges(Point point)
     {
@@ -632,15 +711,15 @@ internal sealed class BattlePassOverlayForm : Form
     {
         var viewport = Math.Max(1, Height - 60);
         var maximum = Math.Max(0, contentHeight - Height + 10);
-        if (maximum == 0) { scrollOffset = 0; scrollTrack = scrollThumb = Rectangle.Empty; return; }
-        scrollOffset = Math.Clamp(scrollOffset, 0, maximum);
+        if (maximum == 0) { if (scrollOffset != 0) Invalidate(); scrollOffset = 0; scrollTrack = scrollThumb = Rectangle.Empty; return; }
+        if (scrollOffset > maximum) { scrollOffset = maximum; Invalidate(); }
         scrollTrack = new Rectangle(Width - 9, 60, 6, viewport - 8);
         var thumbHeight = Math.Max(24, (int)Math.Round(scrollTrack.Height * viewport / (double)Math.Max(viewport, contentHeight)));
         var range = Math.Max(1, scrollTrack.Height - thumbHeight);
         var thumbTop = scrollTrack.Top + (int)Math.Round(range * scrollOffset / (double)maximum);
         scrollThumb = new Rectangle(scrollTrack.Left, thumbTop, scrollTrack.Width, thumbHeight);
-        using var trackBrush = new SolidBrush(Color.FromArgb(110, 120, 120, 120));
-        using var thumbBrush = new SolidBrush(Color.FromArgb(220, 255, 142, 0));
+        using var trackBrush = new SolidBrush(Line);
+        using var thumbBrush = new SolidBrush(Accent);
         graphics.FillRectangle(trackBrush, scrollTrack); graphics.FillRectangle(thumbBrush, scrollThumb);
     }
 
@@ -675,9 +754,9 @@ internal sealed class BattlePassOverlayForm : Form
         var menu = scanPageMenu = new ContextMenuStrip
         {
             ShowImageMargin = false,
-            ForeColor = ScanText,
+            ForeColor = AccentText,
             BackColor = ScanMenuColors.Background,
-            Renderer = new ToolStripProfessionalRenderer(new ScanMenuColors()) { RoundedEdges = false }
+            Renderer = new ToolStripProfessionalRenderer(new ScanMenuColors(this)) { RoundedEdges = false }
         };
         BattlePassPage? selectedPage = null;
         for (var number = 1; number <= count; number++)
@@ -685,7 +764,7 @@ internal sealed class BattlePassOverlayForm : Form
             menu.Items.Add(new ToolStripMenuItem($"Скан {number}")
             {
                 Tag = new BattlePassPage(section, number),
-                ForeColor = ScanText,
+                ForeColor = AccentText,
                 Padding = new Padding(6, 3, 10, 3)
             });
         }
@@ -708,15 +787,15 @@ internal sealed class BattlePassOverlayForm : Form
         menu.Show(PointToScreen(new Point(button.Left, button.Bottom)));
     }
 
-    private sealed class ScanMenuColors : ProfessionalColorTable
+    private sealed class ScanMenuColors(BattlePassOverlayForm overlay) : ProfessionalColorTable
     {
-        public static readonly Color Background = Color.FromArgb(24, 24, 23);
+        public static readonly Color Background = Surface;
         public override Color ToolStripDropDownBackground => Background;
-        public override Color MenuBorder => ScanBorder;
-        public override Color MenuItemSelected => ScanFill;
-        public override Color MenuItemBorder => ScanBorder;
-        public override Color MenuItemSelectedGradientBegin => ScanFill;
-        public override Color MenuItemSelectedGradientEnd => ScanFill;
+        public override Color MenuBorder => overlay.ScanBorder;
+        public override Color MenuItemSelected => overlay.ScanFill;
+        public override Color MenuItemBorder => overlay.ScanBorder;
+        public override Color MenuItemSelectedGradientBegin => overlay.ScanFill;
+        public override Color MenuItemSelectedGradientEnd => overlay.ScanFill;
     }
 
     private void RequestScan(BattlePassPage page)
@@ -786,14 +865,6 @@ internal sealed class BattlePassOverlayForm : Form
         Invalidate();
     }
 
-    private int DescriptionHeight(BattlePassTask task)
-    {
-        var availableWidth = Math.Max(80, Width - 28);
-        var approximateCharacters = Math.Max(18, availableWidth / Math.Max(5, settings.FontSize / 2));
-        var lines = Math.Clamp((int)Math.Ceiling(task.Description.Length / (double)approximateCharacters), 1, 4);
-        return lines * (settings.FontSize + 3);
-    }
-
     protected override void WndProc(ref Message m)
     {
         if (!editing && !actionInputArmed && m.Msg == WmMouseActivate)
@@ -816,7 +887,7 @@ internal sealed class BattlePassOverlayForm : Form
     }
     private void OnMouseMove(object? sender, MouseEventArgs e)
     {
-        ArmActionInputIfNeeded(e.Location);
+        if (!settings.ShowOnlyInGame) ArmActionInputIfNeeded(e.Location);
         if (scrolling && e.Button == MouseButtons.Left)
         {
             UpdateScrollFromPointer(e.Y);

@@ -100,7 +100,7 @@ internal static class WindowGraphicsCapture
                         {
                             if (capture is not null && GameWindowActivity.GetVisibleWindowState(capture.Window) is null)
                             { capture.Dispose(); capture = null; }
-                            capture?.DiscardFrames();
+                            // Leave the pool full between samples. Capture drains stale frames on demand.
                         }
                         catch { capture?.Dispose(); capture = null; }
                         continue;
@@ -114,7 +114,7 @@ internal static class WindowGraphicsCapture
                         if (capture?.Window != request.Window.Handle)
                         {
                             capture?.Dispose(); capture = null;
-                            capture = new NativeSession(request.Window, request.Borderless);
+                            capture = new NativeSession(request.Window, request.Borderless, request.KeepAlive);
                             Interlocked.Increment(ref sessionStarts);
                         }
                         var frame = capture.Capture(request.Window, request.Region, cancel.Token);
@@ -159,7 +159,7 @@ internal static class WindowGraphicsCapture
         private Windows.Graphics.SizeInt32 size;
         public IntPtr Window { get; }
 
-        public NativeSession(GameWindowState window, bool borderless)
+        public NativeSession(GameWindowState window, bool borderless, bool tracking = false)
         {
             Window = window.Handle;
             try
@@ -180,6 +180,7 @@ internal static class WindowGraphicsCapture
             pool = Direct3D11CaptureFramePool.CreateFreeThreaded(graphicsDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, size);
             session = pool.CreateCaptureSession(item);
             session.IsCursorCaptureEnabled = false;
+            if (tracking) TryLimitCaptureRate(session);
             if (borderless && OperatingSystem.IsWindowsVersionAtLeast(10, 0, 20348)
                 && ApiInformation.IsPropertyPresent("Windows.Graphics.Capture.GraphicsCaptureSession", "IsBorderRequired")) session.IsBorderRequired = false;
             session.StartCapture();
@@ -187,7 +188,22 @@ internal static class WindowGraphicsCapture
             catch { Dispose(); throw; }
         }
 
-        public void DiscardFrames()
+        // SDK 22000 predates IGraphicsCaptureSession5. Query it at runtime so older
+        // systems and drivers that reject the interval retain normal capture.
+        private static void TryLimitCaptureRate(GraphicsCaptureSession session)
+        {
+            var iid = new Guid("67c0ea62-1f85-5061-925a-239be0ac09cb");
+            var native = ((IWinRTObject)session).NativeObject;
+            if (Marshal.QueryInterface(native.ThisPtr, ref iid, out var settings) < 0) return;
+            try
+            {
+                // IInspectable (6 slots), get_MinUpdateInterval, put_MinUpdateInterval.
+                _ = Method<SetMinUpdateInterval>(settings, 7)(settings, TimeSpan.FromMilliseconds(100).Ticks);
+            }
+            finally { Release(ref settings); }
+        }
+
+        private void DiscardFrames()
         {
             for (var i = 0; i < 8; i++) { using var frame = pool!.TryGetNextFrame(); if (frame is null) break; }
         }
@@ -356,6 +372,7 @@ internal static class WindowGraphicsCapture
     }
     [StructLayout(LayoutKind.Sequential)] private struct TextureBox { public uint Left, Top, Front, Right, Bottom, Back; }
     [StructLayout(LayoutKind.Sequential)] private struct MappedTexture { public IntPtr Data; public uint RowPitch, DepthPitch; }
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int SetMinUpdateInterval(IntPtr self, long ticks);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CreateForWindow(IntPtr self, IntPtr window, ref Guid iid, out IntPtr item);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetInterface(IntPtr self, ref Guid iid, out IntPtr result);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void GetTextureDescription(IntPtr self, out TextureDescription description);

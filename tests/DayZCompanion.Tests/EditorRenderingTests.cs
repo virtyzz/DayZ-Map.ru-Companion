@@ -121,7 +121,7 @@ internal static class EditorRenderingTests
                         settings.PlayerPositionTracking.MapId = connected ? "cherno" : "";
                         var payload = new
                         {
-                            config, openTab = connected ? "player-position" : null,
+                            config, wheelDefaults = RadialSettings.Defaults(), openTab = connected ? "player-position" : null,
                             dayZ = new { settings, status = new DayZCompanionStatus("Fixture", null, null, false, null, [], "", false, "", []) },
                             performance = new PerformanceSnapshot(), performanceDefaults = new PerformanceSettings(),
                             battlePass = new { settings = battlePassSettings, snapshot = new BattlePassSnapshot(), manualTasks = Array.Empty<object>() },
@@ -149,7 +149,46 @@ internal static class EditorRenderingTests
                                     throw new Error('Bundled OCR displayed manual setup controls on ' + tab);
                                 result.push({ tab, heading });
                             }
+                            window.DayZMapCompanion.openTab('wheel');
+                            if (document.querySelectorAll('[data-wheel-slot]').length !== 8 ||
+                                document.querySelector('[data-wheel-mode]').options.length !== 4)
+                                throw new Error('Missing wheel controls');
+                            const changeWheel = (query, value) => {
+                                const control = document.querySelector(query);
+                                control.value = value;
+                                control.dispatchEvent(new Event('change'));
+                            };
+                            changeWheel('[data-wheel-mode]', 'keys');
+                            if (state.treasures.destination) {
+                                changeWheel('[data-wheel-profile]', 'profile');
+                                if (state.config.Wheel.Profiles[state.treasures.destination.SessionId + ':cherno'] !== 'profile')
+                                    throw new Error('Wheel destination lost');
+                            }
+                            changeWheel('[data-wheel-slot="2"]', 'Вода');
+                            if (state.config.Wheel.Labels[2] !== 'Вода') throw new Error('Sector edit lost');
+                            document.querySelector('[data-wheel-reset]').click();
+                            if (state.config.Wheel.Mode !== 'keys' || state.config.Wheel.Labels.join() !== state.wheelDefaults.join())
+                                throw new Error('Wheel reset failed');
                             window.DayZMapCompanion.openTab('tasks');
+                            const accentPicker = () => document.getElementById('bp-accent');
+                            const accentHex = () => document.getElementById('bp-hex');
+                            accentPicker().value = '#bd72ff';
+                            accentPicker().dispatchEvent(new Event('input'));
+                            if (accentHex().value !== '#BD72FF') throw new Error('Accent preview failed');
+                            accentPicker().dispatchEvent(new Event('change'));
+                            if (state.battlePass.settings.AccentColor !== '#BD72FF') throw new Error('Palette change lost');
+                            accentHex().value = 'badhex';
+                            if (accentHex().validity.valid) throw new Error('Invalid accent accepted');
+                            accentHex().value = '42bb70';
+                            accentHex().dispatchEvent(new Event('change'));
+                            if (accentPicker().value !== '#42bb70' || state.battlePass.settings.AccentColor !== '#42BB70')
+                                throw new Error('HEX input did not update the palette');
+                            document.querySelector('[data-bp-classic-accent]').click();
+                            if (accentPicker().value !== '#ffa500' || accentHex().value !== '#FFA500' ||
+                                state.battlePass.settings.AccentColor !== '#FFA500')
+                                throw new Error('Classic orange accent not restored');
+                            document.querySelector('[data-bp-reset-accent]').click();
+                            if (accentHex().value !== '#00E2ED') throw new Error('Default accent not restored');
                             const battlePassPageCount = section => document.querySelector(`[data-bp-scan-row="${section}"] select`)?.options.length ?? 1;
                             if (battlePassPageCount('Daily') !== 3 || battlePassPageCount('Weekly') !== 4 || battlePassPageCount('Seasonal') !== 3)
                                 throw new Error('Configured page counts did not reach the scan controls');
@@ -295,7 +334,7 @@ internal static class EditorRenderingTests
                         using var report = JsonDocument.Parse(result);
                         if (!report.RootElement.GetProperty("ok").GetBoolean()) throw new Exception(result);
                         var tabs = report.RootElement.GetProperty("tabs").GetArrayLength();
-                        if (tabs != 15) throw new Exception($"Expected 15 tabs, rendered {tabs}");
+                        if (tabs != 16) throw new Exception($"Expected 16 tabs, rendered {tabs}");
                         Console.WriteLine($"  Rendered {tabs} editor tabs, map connected: {connected}");
                     }
                     form.ClientSize = new System.Drawing.Size(1060, 900);

@@ -45,7 +45,16 @@ internal sealed class ScreenRegionSelector : Form
         if (screenshot.Width != virtualBounds.Width || screenshot.Height != virtualBounds.Height)
             throw new ArgumentException("The screenshot must match the virtual screen.", nameof(screenshot));
 
-        return new MultiMonitorSelector(screenshot, virtualBounds).Select();
+        var previous = GetForegroundWindow();
+        try { return new MultiMonitorSelector(screenshot, virtualBounds).Select(); }
+        finally
+        {
+            if (previous != IntPtr.Zero && IsWindowVisible(previous) && GetForegroundWindow() != previous)
+            {
+                if (IsIconic(previous)) ShowWindow(previous, SwRestore);
+                SetForegroundWindow(previous);
+            }
+        }
     }
 
     public static Rectangle? SelectRegion(Bitmap screenshot, Rectangle displayBounds)
@@ -222,8 +231,15 @@ internal sealed class ScreenRegionSelector : Form
                 foreach (var selector in selectors.Skip(1)) selector.Show(primary);
             };
             primary.FormClosed += (_, _) => Cancel();
-            primary.ShowDialog();
-            return selection;
+            try
+            {
+                primary.ShowDialog();
+                return selection;
+            }
+            finally
+            {
+                foreach (var selector in selectors) selector.Dispose();
+            }
         }
 
         private void Complete(Rectangle value)
@@ -267,6 +283,15 @@ internal sealed class ScreenRegionSelector : Form
         // done while the user has explicitly opened the capture selector.
         ClipCursor(IntPtr.Zero);
     }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
 
     private const int SwRestore = 9;
 

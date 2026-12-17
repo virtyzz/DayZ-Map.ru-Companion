@@ -55,17 +55,87 @@ internal static class PerformanceTests
             await server.SendAsync(Reply(), second.RemoteEndPoint, deadline.Token);
             var next = await server.ReceiveAsync(deadline.Token);
             Check(next.RemoteEndPoint.Equals(first.RemoteEndPoint), "A new query changed the source endpoint");
+            await Task.Delay(20, deadline.Token);
             await server.SendAsync(Reply(), next.RemoteEndPoint, deadline.Token);
         });
         var reply = await client.QueryAsync(deadline.Token);
         var nextReply = await client.QueryAsync(deadline.Token);
         await responder;
-        Check(reply.Name == "Test DayZ" && reply.Milliseconds >= 0, "UDP measurement failed");
-        Check(nextReply.Name == reply.Name, "Follow-up query failed");
+        Check(reply.Name == "Test DayZ" && reply.Milliseconds is null, "First reply must supply only metadata");
+        Check(nextReply.Name == reply.Name && nextReply.Milliseconds >= 0, "Follow-up UDP measurement failed");
         // The same socket stays open and deliberately stops answering.
         try { await client.QueryAsync(deadline.Token); }
         catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { return; }
         throw new Exception("Unanswered query did not time out within its own deadline");
+    }
+
+    public static void UdpLateReplyResetsSocket() => UdpLateReplyResetsSocketAsync().GetAwaiter().GetResult();
+    private static async Task UdpLateReplyResetsSocketAsync()
+    {
+        using var server = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        using var client = new A2sQueryClient((IPEndPoint)server.Client.LocalEndPoint!, IPAddress.Loopback);
+
+        var initialQuery = client.QueryAsync(deadline.Token);
+        var initialRequest = await server.ReceiveAsync(deadline.Token);
+        await server.SendAsync(Reply(), initialRequest.RemoteEndPoint, deadline.Token);
+        await initialQuery;
+
+        // Queue a reply after the exchange has finished, before the next request.
+        await server.SendAsync(Reply(2207), initialRequest.RemoteEndPoint, deadline.Token);
+        var recoveredQuery = client.QueryAsync(deadline.Token);
+        var recoveredRequest = await server.ReceiveAsync(deadline.Token);
+        Check(!recoveredRequest.RemoteEndPoint.Equals(initialRequest.RemoteEndPoint), "Queued reply did not trigger a new socket");
+        await server.SendAsync(Reply(), recoveredRequest.RemoteEndPoint, deadline.Token);
+        var recoveredReply = await recoveredQuery;
+        Check(recoveredReply.GamePort == 2206 && recoveredReply.Milliseconds is null, "Expected fresh metadata without a warm-up RTT");
+
+        var nextQuery = client.QueryAsync(deadline.Token);
+        var nextRequest = await server.ReceiveAsync(deadline.Token);
+        Check(nextRequest.RemoteEndPoint.Equals(recoveredRequest.RemoteEndPoint), "The recovered socket was not reused");
+        await Task.Delay(20, deadline.Token);
+        await server.SendAsync(Reply(), nextRequest.RemoteEndPoint, deadline.Token);
+        Check((await nextQuery).Milliseconds >= 0, "Latency was not restored after the warm-up reply");
+    }
+
+    public static void UdpDuplicateAfterSend() => UdpDuplicateAfterSendAsync().GetAwaiter().GetResult();
+
+    private static async Task UdpDuplicateAfterSendAsync()
+    {
+        Check(A2sQueryClient.SuspiciousRtt(0.25, 55) && A2sQueryClient.SuspiciousRtt(4, 55),
+            "An abrupt near-zero reply was accepted");
+        Check(!A2sQueryClient.SuspiciousRtt(0.3, 0.4) && !A2sQueryClient.SuspiciousRtt(50, 55),
+            "Stable LAN or WAN samples were rejected");
+        using var server = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var token = deadline.Token;
+        using var client = new A2sQueryClient((IPEndPoint)server.Client.LocalEndPoint!, IPAddress.Loopback);
+
+        var warm = client.QueryAsync(token);
+        var first = await server.ReceiveAsync(token);
+        await Task.Delay(65, token);
+        await server.SendAsync(Reply(), first.RemoteEndPoint, token);
+        await warm;
+
+        var pending = client.QueryAsync(token);
+        var request = await server.ReceiveAsync(token);
+        await server.SendAsync(Reply(2207), request.RemoteEndPoint, token);
+        var retry = await server.ReceiveAsync(token);
+        Check(!retry.RemoteEndPoint.Equals(request.RemoteEndPoint), "Recovery reused the contaminated socket");
+        await Task.Delay(30, token);
+        await server.SendAsync(Reply(), retry.RemoteEndPoint, token);
+        var recovered = await pending;
+        Check(recovered.GamePort == 2206 && recovered.Milliseconds is null, "Duplicate reached metadata or jitter");
+
+        var measured = client.QueryAsync(token);
+        var probe = await server.ReceiveAsync(token);
+        await Task.Delay(220, token);
+        byte[] challenge = [255, 255, 255, 255, 0x41, 1, 2, 3, 4];
+        await server.SendAsync(challenge, probe.RemoteEndPoint, token);
+        var final = await server.ReceiveAsync(token);
+        await Task.Delay(30, token);
+        await server.SendAsync(Reply(), final.RemoteEndPoint, token);
+        Check((await measured).Milliseconds is >= 15 and < 200, "Challenge was included in RTT");
     }
 
     public static void PresentMonV1AndV2Csv()

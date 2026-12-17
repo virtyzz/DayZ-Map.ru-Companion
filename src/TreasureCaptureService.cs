@@ -12,6 +12,74 @@ internal sealed class TreasureCaptureService
 
     public TreasureCaptureService(TreasureCaptureStore store) => this.store = store;
 
+    public event Action? QueueChanged;
+    public bool Processing { get; private set; }
+    public int Queued { get; private set; }
+
+    public void CaptureAndQueue()
+    {
+        var capture = CaptureImage();
+        if (capture is null) return;
+        var captures = store.Load();
+        captures.Insert(0, capture);
+        store.Save(captures);
+        ResumeQueue();
+    }
+
+    public void ResumeQueue()
+    {
+        if (Processing)
+        {
+            Queued = store.Load().Count(item => item.Status == TreasureRecognitionStatus.Queued);
+            QueueChanged?.Invoke();
+            return;
+        }
+        _ = ProcessQueueAsync();
+    }
+
+    private async Task ProcessQueueAsync()
+    {
+        Processing = true;
+        try
+        {
+            while (true)
+            {
+                var captures = store.Load();
+                var pending = captures.Where(item => item.Status is TreasureRecognitionStatus.Queued or TreasureRecognitionStatus.Recognizing).ToList();
+                if (pending.Count == 0) break;
+                Queued = pending.Count - 1;
+                var capture = pending[^1];
+                capture.Status = TreasureRecognitionStatus.Recognizing;
+                store.Save(captures);
+                QueueChanged?.Invoke();
+                try
+                {
+                    await Task.Run(() => RecognizeCaptureAsync(capture));
+                }
+                catch (Exception ex)
+                {
+                    AppRuntimeLog.Error("Treasure OCR failed", ex);
+                    capture.Status = TreasureRecognitionStatus.Ambiguous;
+                    capture.RawText = "OCR error: " + ex.Message;
+                }
+
+                // Preserve captures, edits and deletions made while OCR was running.
+                var latest = store.Load();
+                var index = latest.FindIndex(item => item.Id == capture.Id && item.Status == TreasureRecognitionStatus.Recognizing);
+                if (index < 0) continue;
+                latest[index] = capture;
+                store.Save(latest);
+            }
+        }
+        catch (Exception ex) { AppRuntimeLog.Error("Treasure queue failed", ex); }
+        finally
+        {
+            Processing = false;
+            Queued = 0;
+            QueueChanged?.Invoke();
+        }
+    }
+
     public async Task<TreasureCapture?> CaptureAsync(CancellationToken cancellationToken = default)
     {
         var capture = CaptureImage();

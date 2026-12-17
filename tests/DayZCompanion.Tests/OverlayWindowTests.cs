@@ -4,6 +4,84 @@ using CrosshairMarker;
 
 internal static class OverlayWindowTests
 {
+    public static void WheelSettings()
+    {
+        var config = new AppConfig { Wheel = new() { Mode = "locked", Key = 0, Labels = ["Вода", " "] } };
+        config.Normalize();
+        if (config.Wheel.Mode != "mouse" || config.Wheel.Key != 4 || config.Wheel.Labels.Length != 8
+            || config.Wheel.Labels[1] != "Опасность") throw new Exception("Invalid wheel defaults");
+        var copy = config.Clone();
+        copy.Wheel.Profiles["user:cherno"] = "dest";
+        copy.Wheel.Labels[0] = "Дом";
+        var restored = System.Text.Json.JsonSerializer.Deserialize<AppConfig>(System.Text.Json.JsonSerializer.Serialize(copy))!;
+        restored.Normalize();
+        if (config.Wheel.Profiles.Count != 0 || restored.Wheel.Profiles["user:cherno"] != "dest") throw new Exception("Profile persistence");
+        if (config.Wheel.Labels[0] != "Вода" || restored.Wheel.Labels[0] != "Дом") throw new Exception("Sector persistence");
+        if (RadialWheel.Sector(10, -5) != -1 || RadialWheel.Step(-1, -1) != 7 || RadialWheel.Step(7, 1) != 0)
+            throw new Exception("Dead zone or wrap");
+        for (int i = 0; i < 8; i++)
+        {
+            double angle = i * Math.PI / 4;
+            if (RadialWheel.Sector(100 * Math.Sin(angle), -100 * Math.Cos(angle)) != i) throw new Exception("Sector direction");
+            using var image = WheelRenderer.Render(440, new(), i, false);
+            if (image.GetPixel(0,0).A != 0 || image.GetPixel(220,220).A == 0) throw new Exception("Wheel alpha");
+        }
+    }
+
+    public static void WheelPreview() => RunOnSta(() =>
+    {
+        using var owner = new System.Windows.Forms.Form { Width = 800, Height = 600 };
+        var keys = new HashSet<int>();
+        using var wheel = new RadialWheel(new(), GetActiveWindow, keys.Contains,
+            () => GameWindowActivity.GetVisibleWindowState(owner.Handle));
+        var deliveries = 0;
+        string? submitted = null;
+        wheel.SaveMarker = (_, name) => { deliveries++; submitted = name; return Task.FromResult("OK"); };
+        owner.Show();
+        owner.Activate();
+        PumpUntil(() => GetActiveWindow() == owner.Handle);
+        foreach (var mode in new[] { "mouse", "scroll", "keys", "focus" })
+        {
+            wheel.Configure(new() { Mode = mode });
+            wheel.Preview(owner.Handle);
+            System.Windows.Forms.Application.DoEvents();
+            if (!IsWindowVisible(wheel.Handle) || GetActiveWindow() != (mode == "focus" ? wheel.Handle : owner.Handle))
+                throw new Exception($"Preview focus failed: {mode}, visible={wheel.Visible}, foreground={GetForegroundWindow()}, active={GetActiveWindow()}");
+            if (mode == "keys")
+            {
+                keys.Add((int)System.Windows.Forms.Keys.F4);
+                keys.Add((int)System.Windows.Forms.Keys.D2);
+                var elapsed = Stopwatch.StartNew();
+                PumpUntil(() => elapsed.ElapsedMilliseconds > 120);
+                keys.Clear();
+                PumpUntil(() => elapsed.ElapsedMilliseconds > 250);
+                if (!IsWindowVisible(wheel.Handle)) throw new Exception("Missing confirmation");
+            }
+            else keys.Add((int)System.Windows.Forms.Keys.Escape);
+            PumpUntil(() => !IsWindowVisible(wheel.Handle));
+            keys.Clear();
+            if (GetActiveWindow() != owner.Handle) throw new Exception("Preview did not close");
+            if (deliveries != 0) throw new Exception("Preview must not upload marks");
+        }
+        var settings = new RadialSettings { Mode = "mouse", Enabled = true };
+        settings.Labels[2] = "Вода";
+        wheel.Configure(settings);
+        keys.Add((int)System.Windows.Forms.Keys.F4);
+        PumpUntil(() => IsWindowVisible(wheel.Handle));
+        wheel.ApplyRelativeMotion(100, 0);
+        if (deliveries != 0) throw new Exception("Sent before release");
+        keys.Clear();
+        PumpUntil(() => deliveries == 1);
+        if (submitted != "Вода") throw new Exception("Wrong configured sector");
+        wheel.Configure(settings);
+        keys.Add((int)System.Windows.Forms.Keys.F4);
+        PumpUntil(() => IsWindowVisible(wheel.Handle));
+        wheel.ApplyRelativeMotion(0, -100);
+        keys.Add((int)System.Windows.Forms.Keys.Escape);
+        PumpUntil(() => !IsWindowVisible(wheel.Handle));
+        if (deliveries != 1) throw new Exception("Escape must not send");
+    }, "Wheel preview");
+
     public static void PerformanceVisibilityFollowsGame()
     {
         Exception? failure = null;
@@ -86,7 +164,7 @@ internal static class OverlayWindowTests
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
         thread.Join();
-        if (failure is not null) throw new Exception(message, failure);
+        if (failure is not null) throw new Exception($"{message}: {failure}", failure);
     }
 
     private static void Run()
@@ -133,7 +211,11 @@ internal static class OverlayWindowTests
         var available = false;
         GameWindowState? FindGame() => available ? GameWindowActivity.GetVisibleWindowState(game.Handle) : null;
         using var crosshair = new OverlayForm(FindGame);
-        using var quests = new BattlePassOverlayForm(FindGame);
+        // Windows can deny a background test process global foreground access.
+        // In that case use the active window of the isolated STA for the overlay.
+        var ownsForeground = GetForegroundWindow() == game.Handle;
+        IntPtr ActiveWindow() => ownsForeground ? GetForegroundWindow() : GetActiveWindow();
+        using var quests = new BattlePassOverlayForm(FindGame, ActiveWindow);
         var config = new AppConfig { ShowOnlyInGame = true };
         var settings = new BattlePassSettings { ShowOnlyInGame = true };
         crosshair.ApplySettings(config.Clone());
@@ -141,10 +223,21 @@ internal static class OverlayWindowTests
         if (crosshair.Visible || quests.Visible) throw new Exception("An overlay was visible without a game window");
 
         available = true;
+        game.Activate();
         PumpUntil(() => crosshair.Visible && quests.Visible);
         using var other = new System.Windows.Forms.Form();
         other.Show(); other.Activate();
-        var foreground = GetForegroundWindow();
+        var foreground = ActiveWindow();
+        PumpUntil(() => !quests.Visible && crosshair.Visible);
+        if (ActiveWindow() != foreground) throw new Exception("Hiding quests stole focus");
+        settings.OverlayEditingEnabled = true;
+        quests.Apply(settings, new BattlePassSnapshot());
+        if (quests.Visible) throw new Exception("Editing exposed quests above another application");
+        game.Activate();
+        PumpUntil(() => quests.Visible);
+        settings.OverlayEditingEnabled = false;
+        quests.Apply(settings, new BattlePassSnapshot());
+        foreground = game.Handle;
         IntPtr Below(IntPtr window) => GetWindow(window, 2);
         PumpUntil(() => (Below(crosshair.Handle) == quests.Handle && Below(quests.Handle) == game.Handle)
             || (Below(quests.Handle) == crosshair.Handle && Below(crosshair.Handle) == game.Handle));
@@ -153,8 +246,8 @@ internal static class OverlayWindowTests
         var client = FindGame()!.ClientBounds;
         PumpUntil(() => crosshair.Left == client.Left + (client.Width - crosshair.Width) / 2
             && quests.Left == client.Left + settings.Left);
-        if (Below(quests.Handle) != order || IsTopmost(crosshair) || IsTopmost(quests) || GetForegroundWindow() != foreground)
-            throw new Exception("Game-bound overlays changed their order, became globally topmost or stole focus");
+        if (Below(quests.Handle) != order || IsTopmost(crosshair) || IsTopmost(quests) || ActiveWindow() != foreground)
+            throw new Exception($"Order {order}/{Below(quests.Handle)}, topmost {IsTopmost(crosshair)}/{IsTopmost(quests)}, focus {foreground}/{ActiveWindow()}, quests {quests.Handle}, other {other.Handle}, visible {quests.Visible}");
 
         quests.SuspendVisibility();
         quests.Apply(settings, new BattlePassSnapshot());
@@ -162,11 +255,13 @@ internal static class OverlayWindowTests
         quests.ResumeVisibility();
         if (!quests.Visible) throw new Exception("The quest overlay did not resume after capture");
 
+        if (ownsForeground) TestTreasureFocus(game);
+        else Console.WriteLine("Treasure focus check requires a foreground test process. Run the crosshair test separately.");
         game.WindowState = System.Windows.Forms.FormWindowState.Minimized;
         PumpUntil(() => !crosshair.Visible && !quests.Visible);
         settings.OverlayEditingEnabled = true;
         quests.Apply(settings, new BattlePassSnapshot());
-        if (!quests.Visible) throw new Exception("The quest overlay could not be positioned outside the game");
+        if (quests.Visible) throw new Exception("Editing exposed quests above a minimized game");
         settings.OverlayEditingEnabled = false;
         quests.Apply(settings, new BattlePassSnapshot());
         if (quests.Visible) throw new Exception("The quest overlay stayed visible after positioning ended");
@@ -177,7 +272,66 @@ internal static class OverlayWindowTests
         quests.Apply(settings, new BattlePassSnapshot());
         if (!crosshair.Visible || !quests.Visible || !IsTopmost(crosshair) || !IsTopmost(quests))
             throw new Exception("Disabling the option did not restore desktop overlays");
+
+        var snapshot = new BattlePassSnapshot
+        {
+            UpdatedAt = DateTimeOffset.Now,
+            Tasks = [new BattlePassTask { Slot = 1, Title = "Найти комплект инструментов", Current = 3, Target = 10,
+                Description = "Осмотрите мастерские и гаражи." }]
+        };
+        foreach (var width in new[] { 360, 220 })
+        {
+            settings.Width = width;
+            settings.Height = 650;
+            settings.FontSize = width == 220 ? 28 : 14;
+            quests.Apply(settings, snapshot, [new ManualTask { Title = "Собрать аптечки", Current = 2, Target = 2, IsEditing = false }]);
+            using var preview = new System.Drawing.Bitmap(quests.Width, quests.Height);
+            quests.DrawToBitmap(preview, quests.ClientRectangle);
+            if (!quests.Controls.OfType<System.Windows.Forms.Button>().Any())
+                throw new Exception("Manual task controls were not created");
+        }
     }
+
+    private static void TestTreasureFocus(System.Windows.Forms.Form game)
+    {
+        var desktop = System.Windows.Forms.SystemInformation.VirtualScreen;
+        using var bitmap = new System.Drawing.Bitmap(desktop.Width, desktop.Height);
+        using var timer = new System.Windows.Forms.Timer { Interval = 150 };
+        var cancel = false;
+        var posted = false;
+        timer.Tick += (_, _) =>
+        {
+            var selector = System.Windows.Forms.Application.OpenForms.OfType<ScreenRegionSelector>().FirstOrDefault();
+            if (selector is null) return;
+            if (posted)
+            {
+                selector.Close();
+                return;
+            }
+            posted = true;
+            timer.Interval = 2500;
+            if (cancel) PostMessage(selector.Handle, 0x100, 27, 0); // Escape
+            else
+            {
+                PostMessage(selector.Handle, 0x201, 1, (20 << 16) | 20);
+                PostMessage(selector.Handle, 0x202, 0, (90 << 16) | 100);
+            }
+        };
+        foreach (var escape in new[] { false, true })
+        {
+            game.Activate();
+            cancel = escape;
+            posted = false;
+            timer.Interval = 150;
+            timer.Start();
+            var region = ScreenRegionSelector.SelectRegion(bitmap);
+            timer.Stop();
+            if (region.HasValue == escape || GetForegroundWindow() != game.Handle)
+                throw new Exception($"Treasure selection failed to restore focus (cancel={escape})");
+        }
+    }
+
+    [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr handle, uint message, nint wParam, nint lParam);
 
     private static bool IsTopmost(System.Windows.Forms.Form window) => (GetWindowLong(window.Handle, -20) & 8) != 0;
 
@@ -192,6 +346,8 @@ internal static class OverlayWindowTests
         }
     }
 
+    [DllImport("user32.dll")] private static extern IntPtr GetActiveWindow();
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLong(IntPtr window, int index);

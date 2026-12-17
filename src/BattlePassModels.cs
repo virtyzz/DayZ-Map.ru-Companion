@@ -197,6 +197,8 @@ internal sealed class BattlePassSettings
     public int Top { get; set; } = 160;
     public int Width { get; set; } = 360;
     public int Height { get; set; } = 470;
+    public const string DefaultAccentColor = "#00E2ED";
+    public string AccentColor { get; set; } = DefaultAccentColor;
     public int Opacity { get; set; } = 230;
     public int FontSize { get; set; } = 14;
     public bool OverlayCollapsed { get; set; }
@@ -229,6 +231,10 @@ internal sealed class BattlePassSettings
         Top = Math.Max(0, Top);
         Width = Math.Clamp(Width, 220, 900);
         Height = Math.Clamp(Height, 92, 850);
+        var hex = AccentColor?.Trim();
+        if (hex?.StartsWith('#') == true) hex = hex[1..];
+        AccentColor = hex is { Length: 6 } && hex.All(Uri.IsHexDigit)
+            ? "#" + hex.ToUpperInvariant() : DefaultAccentColor;
         Opacity = Math.Clamp(Opacity, 40, 255);
         FontSize = Math.Clamp(FontSize, 9, 28);
         if (!ShowDaily && !ShowWeekly && !ShowSeasonal) ShowDaily = true;

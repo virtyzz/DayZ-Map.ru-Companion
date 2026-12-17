@@ -43,7 +43,8 @@ internal sealed class PlayerPositionTrackingController : IDisposable
     }
     private async Task RunAsync(CancellationTokenSource owner, CancellationToken token)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(125));
+        var samplePeriod = TimeSpan.FromMilliseconds(250);
+        using var timer = new PeriodicTimer(samplePeriod);
         using var frames = new PlayerPositionHudFrames();
         (string Server, Guid? ConnectionId, TreasureMapOption Map, GameWindowState Window, Rectangle Region)? lastSource = null;
         PlayerPosition? lastPosition = null;
@@ -59,6 +60,8 @@ internal sealed class PlayerPositionTrackingController : IDisposable
                 var settings = getSettings();
                 settings.Normalize();
                 if (!settings.Enabled || settings.Paused) break;
+                // A fresh sample will be taken before consuming the OCR result.
+                if (recognition is { IsCompleted: false }) continue;
                 var originalRegion = settings.Clone();
                 try
                 {
@@ -139,6 +142,9 @@ internal sealed class PlayerPositionTrackingController : IDisposable
                     }
 
                     var interval = settings.ConsecutiveErrors > 0 ? Math.Min(settings.IntervalSeconds, 1) : settings.IntervalSeconds;
+                    var period = settings.ConsecutiveErrors > 0 && unconfirmed is null
+                        ? TimeSpan.FromSeconds(interval) : samplePeriod;
+                    if (timer.Period != period) timer.Period = period;
                     frames.Observe(frame, TimeSpan.FromSeconds(interval), recognition is null ? unconfirmed?.MeasuredAt : null);
                     if (recognition is null && frames.TakePending() is { } pending)
                     {
@@ -149,6 +155,8 @@ internal sealed class PlayerPositionTrackingController : IDisposable
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested)
                 {
+                    capture.ReleaseSession();
+                    timer.Period = TimeSpan.FromSeconds(1);
                     frames.Reset();
                     unconfirmed = null;
                     generation++;

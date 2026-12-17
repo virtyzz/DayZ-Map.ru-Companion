@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace CrosshairMarker;
 
 internal sealed record TreasureMapOption(string Id, string Name, int Width = 0, int Height = 0);
@@ -7,7 +9,8 @@ internal sealed record TreasureMarkerTemplate(string Name, string Type, string C
 internal sealed record DayZPrivateMarker(int Type, int Uid, string Name, string Icon, List<double> Position, int CurrentSubgroup, int ColorA, int ColorR, int ColorG, int ColorB, string CreatorSteamID, double CircleRadius, int CircleColorA, int CircleColorR, int CircleColorG, int CircleColorB, int CircleStriked, int CircleLayer, int ShowAllPlayerNametags);
 internal sealed record TreasurePendingMarker(string CaptureId, DayZPrivateMarker Marker);
 internal sealed record TreasureMapBatch(string SessionId, string MapId, string ProfileId, TreasureMarkerTemplate Template, List<TreasureCoordinate> Coordinates, List<TreasurePendingMarker> Markers);
-internal sealed record TreasureCoordinate(string CaptureId, int X, int Z);
+internal sealed record TreasureCoordinate(string CaptureId, int X, int Z,
+    [property: JsonPropertyName("height"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Height = null);
 internal sealed record TreasureDeliveryOutcome(string CaptureId, string Result, string Message);
 
 internal sealed class TreasureMapBridge
@@ -53,12 +56,18 @@ internal sealed class TreasureMapBridge
     public static TreasureMapBatch BuildBatch(TreasureDestinationSession session, string mapId, string profileId,
         string markerName, string markerType, string markerColor, IEnumerable<TreasureCapture> captures, bool includeDayZMarkers = false)
     {
+        var coordinates = captures.Where(item => item.HasCoordinates)
+            .Select(item => new TreasureCoordinate(item.Id, item.X!.Value, item.Z!.Value)).ToList();
+        return BuildCoordinateBatch(session, mapId, profileId, markerName, markerType, markerColor, coordinates, includeDayZMarkers);
+    }
+
+    internal static TreasureMapBatch BuildCoordinateBatch(TreasureDestinationSession session, string mapId, string profileId,
+        string markerName, string markerType, string markerColor, List<TreasureCoordinate> coordinates, bool includeDayZMarkers = false)
+    {
         var map = session.Maps.SingleOrDefault(item => item.Id == mapId);
         if (map is null) throw new DayZCompanionException("Выбранная карта недоступна.");
         var profile = session.Profiles.SingleOrDefault(item => item.MapId == mapId && item.Id == profileId);
         if (profile is null || !profile.Writable) throw new DayZCompanionException("Выбранный профиль недоступен для записи.");
-        var coordinates = captures.Where(item => item.HasCoordinates)
-            .Select(item => new TreasureCoordinate(item.Id, item.X!.Value, item.Z!.Value)).ToList();
         if (coordinates.Count == 0) throw new DayZCompanionException("Нет координат для отправки.");
         if (map.Width > 0 && map.Height > 0 && coordinates.Any(item => item.X < 0 || item.X > map.Width || item.Z < 0 || item.Z > map.Height))
             throw new DayZCompanionException($"Координаты должны быть в пределах карты: X 0–{map.Width}, Z 0–{map.Height}.");
