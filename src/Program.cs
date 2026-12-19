@@ -9,6 +9,11 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args is [GpsOcrWorker.Argument])
+        {
+            Environment.ExitCode = GpsOcrWorker.Run();
+            return;
+        }
         if (args.Length == 2 && args[0] == AppUpdater.HostArgument)
         {
             Environment.ExitCode = AppUpdater.RunHost(args[1]);

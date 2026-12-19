@@ -145,12 +145,15 @@ internal sealed class PlayerPositionTrackingController : IDisposable
                     var period = settings.ConsecutiveErrors > 0 && unconfirmed is null
                         ? TimeSpan.FromSeconds(interval) : samplePeriod;
                     if (timer.Period != period) timer.Period = period;
-                    frames.Observe(frame, TimeSpan.FromSeconds(interval), recognition is null ? unconfirmed?.MeasuredAt : null);
+                    frames.Observe(frame, TimeSpan.FromSeconds(interval), unconfirmed?.MeasuredAt, takeOwnership: true);
                     if (recognition is null && frames.TakePending() is { } pending)
                     {
                         recognitionGeneration = generation;
                         // Preprocessing and OCR can take time.
-                        recognition = Task.Run(() => capture.RecognizeFrameAsync(pending, map, token));
+                        var confirm = unconfirmed is not null;
+                        var mask = frames.SubmittedMask;
+                        recognition = Task.Run(() => capture.RecognizeFrameAsync(pending, map, token,
+                            confirm: confirm, submittedMask: mask));
                     }
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested)

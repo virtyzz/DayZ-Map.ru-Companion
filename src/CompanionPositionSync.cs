@@ -36,6 +36,7 @@ internal sealed class CompanionPositionSync : IDisposable
         accountChangedAt = DateTimeOffset.UtcNow;
         owner = account.Session;
         bridge.PositionQueued += RequestPublication;
+        bridge.StateChanged += RequestPublication;
         var token = shutdown.Token;
         worker = Task.Run(() => RunAsync(token));
         refresh = Task.Run(() => RefreshProfilesAsync(token));
@@ -216,6 +217,7 @@ internal sealed class CompanionPositionSync : IDisposable
     public void Dispose()
     {
         bridge.PositionQueued -= RequestPublication;
+        bridge.StateChanged -= RequestPublication;
         shutdown.Cancel();
         publicationRequests.Writer.TryComplete();
         _ = Task.WhenAll(worker, refresh).ContinueWith(_ =>

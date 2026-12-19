@@ -6,7 +6,7 @@ const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '../src/EditorForm.cs'), 'utf8');
 new vm.Script(source.split('<script>')[1].split('</script>')[0]);
-const accountSource = source.slice(source.indexOf('let accountEmail ='), source.indexOf('function renderPlayerPosition()'));
+const accountSource = source.slice(source.indexOf('let accountEmail ='), source.indexOf('function renderPlayerPosition('));
 const accountContext = vm.createContext({ state: { account: {} }, escapeHtml: String });
 vm.runInContext(accountSource, accountContext);
 const accountHtml = () => vm.runInContext('renderAccount()', accountContext);
@@ -20,7 +20,7 @@ accountContext.state.account = { user: { DisplayName: 'Игрок', Email: 'play
 assert.match(accountHtml(), /Вход выполнен/);
 assert.match(accountHtml(), /data-account-action="logout"/);
 assert.doesNotMatch(accountHtml(), /data-account-action="discord"/);
-const renderer = source.slice(source.indexOf('function renderPlayerPosition()'), source.indexOf('function renderTreasures()'));
+const renderer = source.slice(source.indexOf('function renderPlayerPosition('), source.indexOf('function renderTreasures('));
 const bindings = source.slice(source.indexOf('  const positionSetting = () =>'), source.indexOf('  syncTreasureCaptureLayout();'));
 const settingsDetails = (key, title, content) => `<details data-settings-disclosure="${key}"><summary>${title}</summary>${content}</details>`;
 for (const center of [false, true]) for (const keepZoom of [false, true]) for (const showLabel of [false, true]) for (const labelContent of ['name', 'position', 'both']) {
@@ -39,7 +39,7 @@ for (const center of [false, true]) for (const keepZoom of [false, true]) for (c
     });
     vm.runInContext(renderer, context);
     const render = () => {
-        const html = vm.runInContext('renderPlayerPosition()', context);
+        const html = vm.runInContext('renderPlayerPosition(true)', context);
         const group = html.match(/<div class="field" data-position-centering-block>([\s\S]*?)<\/div>/)[1];
         for (const key of ['center', 'keep-zoom', 'zoom']) assert.match(group, new RegExp(`data-position-${key}\\b`));
         assert.doesNotMatch(group, /class="field"/, 'centering controls share a single field');
@@ -89,15 +89,18 @@ const sharingHtml = vm.runInContext('renderPlayerPosition()', sharingContext);
 assert.match(sharingHtml, /Только для меня/);
 assert.match(sharingHtml, /Всем на сайте/);
 assert.match(sharingHtml, /Выбранные профили/);
-assert.match(sharingHtml, /data-command="selectPlayerPositionRegion"[\s\S]*data-settings-disclosure="position-display"/);
-assert.match(sharingHtml, /data-settings-disclosure="position-diagnostics"[\s\S]*data-command="testPlayerPosition"/);
+const settingsHtml = vm.runInContext('renderPlayerPosition(true)', sharingContext);
+assert.doesNotMatch(sharingHtml, /data-position-centering-block/);
+assert.doesNotMatch(settingsHtml, /data-position-visibility/);
+assert.match(settingsHtml, /data-command="selectPlayerPositionRegion"[\s\S]*data-settings-disclosure="position-display"/);
+assert.match(settingsHtml, /data-settings-disclosure="position-diagnostics"[\s\S]*data-command="testPlayerPosition"/);
 assert.match(sharingHtml, /data-position-profile value="a" checked/);
 assert.match(sharingHtml, /data-position-profile value="b" checked/);
 assert.doesNotMatch(sharingHtml, /Wrong map/);
 sharingContext.state.account = {};
 const signedOutHtml = vm.runInContext('renderPlayerPosition()', sharingContext);
 assert.match(signedOutHtml, /data-tab="account"/);
-assert.match(signedOutHtml, /data-position-centering-block/);
+assert.match(vm.runInContext('renderPlayerPosition(true)', sharingContext), /data-position-centering-block/);
 assert.doesNotMatch(signedOutHtml, /Откройте DayZ-Map/);
 vm.runInContext(bindings.slice(0, bindings.indexOf('  const savePlayerPositionSettings')), sharingContext);
 const chosen = vm.runInContext('positionSetting()', sharingContext);

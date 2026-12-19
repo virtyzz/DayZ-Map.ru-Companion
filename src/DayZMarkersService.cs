@@ -199,7 +199,7 @@ internal sealed class DayZMarkersService
         if (!string.IsNullOrWhiteSpace(snapshot.Server)) return "Выйдите с сервера DayZ, чтобы загрузить метки.";
         if (blockWhileRunning) return "Закройте DayZ. Запись при запущенной игре запрещена в настройках.";
         if (!snapshot.Running && !snapshot.HelperStarting)
-            return "Закройте DayZ или включите измерения в «Пинг и FPS», чтобы проверить подключение.";
+            return "Закройте DayZ или включите измерения в разделе «Мониторинг», чтобы проверить подключение.";
         if (snapshot.ConnectionMeasuredAt is not { } measured || now - measured > TimeSpan.FromSeconds(12))
             return "Companion пока не может подтвердить выход с сервера. Дождитесь проверки подключения или закройте DayZ.";
         return null;

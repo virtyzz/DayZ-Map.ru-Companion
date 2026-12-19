@@ -33,6 +33,11 @@ if (args.Length == 2 && args[0] == "--preview-performance")
 
 var tests = new (string Name, Action Run)[]
 {
+    ("GPS optimization buffers and noise", GpsOptimizationTests.Buffers),
+    ("GPS optimization checkpoints", GpsOptimizationTests.Checkpoints),
+    ("GPS optimization glyph cache", GpsOptimizationTests.Glyphs),
+    ("GPS optimization persistent OCR", GpsOptimizationTests.Worker),
+    ("GPS has no local HTTP endpoints", () => GpsOptimizationTests.NoLocalGps().GetAwaiter().GetResult()),
     ("Radial wheel selection and persistence", OverlayWindowTests.WheelSettings),
     ("Radial wheel cloud delivery", WheelDeliveryTests.Run),
     ("Radial wheel four preview windows", OverlayWindowTests.WheelPreview),

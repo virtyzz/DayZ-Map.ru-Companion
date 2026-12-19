@@ -1434,6 +1434,9 @@ button:focus-visible, select:focus-visible, input:focus-visible {
 .nav-group-toggle span { position: absolute; right: 14px; color: var(--muted); }
 .nav-group-toggle[aria-expanded="false"]:not(:hover):not(:focus-visible) span { visibility: hidden; }
 .nav-children button {
+  text-align: left;
+  line-height: 1.3;
+  padding-block: 5px;
   min-height: 34px;
   padding-left: 38px;
   color: var(--muted);
@@ -1893,9 +1896,19 @@ input[type="color"] {
 .compact-disclosure > summary { cursor: pointer; color: var(--text); font-weight: 600; font-size: 13px; }
 .compact-disclosure > summary::marker { color: var(--muted); }
 .compact-disclosure[open] > summary { margin-bottom: 9px; }
+.section-tools { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }
+.section-tools .icon { width:16px; height:16px; color:var(--accent); }
+.section-tools h2 { margin:0; }
+.key-row { padding:6px 0; border-bottom:1px solid var(--soft); }
+.key-row .compact-row { flex-wrap:wrap; gap:8px; }
+.key-row .key-binding, .compact-settings kbd { color:var(--accent); background:var(--accent-bg); font:600 12px Consolas, monospace; }
+.key-row .key-binding { min-width:118px; }
+.compact-settings kbd { display:inline-block; padding:4px 7px; border-radius:5px; }
+.nav-children button.active { color:var(--text); }
+.compact-disclosure[data-settings-disclosure^="keys-"] > summary::marker { color:var(--accent); }
 .compact-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .compact-metrics .field { align-content: start; gap: 3px; }
-.compact-metrics strong { font-size: 20px; line-height: 1.15; }
+.compact-metrics strong { color: var(--accent); font-variant-numeric: tabular-nums; font-size: 23px; line-height: 1.15; }
 .compact-settings :is(.compact-row .compact-value, .compact-metrics strong) { min-width: 0; }
 .editor[data-page="overview"] { display: grid; grid-template-rows: minmax(0, 1fr); overflow: clip; }
 .layout:not(.with-crosshair-preview) .section.session {
@@ -2176,6 +2189,7 @@ const iconPaths = {
   chevronDown: '<path d="m4 8 8 8 8-8"/>',
   overview: '<path d="m3 11 9-8 9 8M5 10v11h5v-6h4v6h5V10"/>',
   position: '<circle cx="12" cy="12" r="8"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/>',
+  performance: '<path d="M3 3v18h18M6 14l4-6 4 7 6-10"/>',
   markers: '<path d="M20 10c0 5-8 11-8 11S4 15 4 10a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/>',
   marker: '<path stroke="none" fill="currentColor" fill-rule="evenodd" d="M12 2a8 8 0 0 0-8 8c0 5 8 12 8 12s8-7 8-12a8 8 0 0 0-8-8Zm0 5a3 3 0 1 1 0 6 3 3 0 0 1 0-6Z"/>',
   treasures: '<rect x="3" y="8" width="18" height="13" rx="2"/><path d="M3 12h18M10 12v4h4v-4M8 8V5h8v3"/>',
@@ -2192,29 +2206,33 @@ const icon = name => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="
 const navigation = [
   { icon: "overview", tab: ["overview", "Обзор"] },
   { icon: "position", tab: ["player-position", "Позиция"] },
-  { icon: "markers", tab: ["dayz", "Метки"] },
+  { id: "markers", icon: "markers", label: "Метки", tabs: [
+    ["dayz", "Синхронизация меток"],
+    ["wheel", "Колесо меток"]
+  ] },
   { icon: "treasures", tab: ["treasures", "Клады"] },
-  { icon: "account", tab: ["account", "Аккаунт"] },
   { id: "crosshair", icon: "crosshair", label: "Прицел", tabs: [
-    ["crosshair", "Настройка прицела"],
+    ["crosshair", "Оформление прицела"],
     ["image", "Изображение"],
-    ["profiles", "Профили"],
-    ["hotkeys", "Горячие клавиши"],
-    ["monitor", "Монитор"]
+    ["profiles", "Профили"]
   ] },
-  { id: "tasks", icon: "tasks", label: "Задания", tabs: [
-    ["tasks", "Сканирование"],
-    ["taskhotkeys", "Горячие клавиши"]
-  ] },
+  { icon: "tasks", tab: ["tasks", "Задания"] },
+  { icon: "performance", tab: ["performance", "Мониторинг"] },
+  { icon: "account", tab: ["account", "Аккаунт"] },
   { id: "application", icon: "application", label: "Настройки", tabs: [
     ["general", "Общие"],
-    ["wheel", "Колесо меток"],
-    ["performance", "Пинг и FPS"],
+    ["position-settings", "Позиция"],
+    ["marker-settings", "Метки"],
+    ["treasure-settings", "Клады"],
+    ["monitor", "Прицел"],
+    ["task-settings", "Задания"],
+    ["performance-settings", "Мониторинг"],
+    ["hotkeys", "Горячие клавиши"],
     ["updates", "Обновление"]
   ] }
 ];
 let expandedNavGroups = new Set();
-const expandedSettings = new Set();
+const expandedSettings = new Set(["keys-crosshair"]);
 let queryPortDraft = null;
 
 function settingsDetails(key, title, content) {
@@ -2485,7 +2503,7 @@ function renderDataChanged(previous, next) {
     return { ...settings, PlayerPositionTracking: tracking };
   };
   const markerFileStatus = status => {
-    if (!status || activeTab !== "dayz") return undefined;
+    if (!status || !["dayz", "marker-settings"].includes(activeTab)) return undefined;
     const { SessionMarkers, MarkerServer, ...fileStatus } = status;
     return fileStatus;
   };
@@ -2528,6 +2546,7 @@ function renderSidebar() {
     const children = item.tabs.map(([id, label]) => `<button ${id === activeTab ? 'class="active" aria-current="page"' : ""} data-tab="${id}">${label}</button>`).join("");
     return `<div class="nav-group"><button class="nav-group-toggle ${current ? "current" : ""}" aria-expanded="${open}" data-nav-group="${item.id}">${icon(item.icon)}${item.label}<span aria-hidden="true">${open ? "▾" : "▸"}</span></button>${open ? `<div class="nav-children">${children}</div>` : ""}</div>`;
   }).join("");
+  document.querySelector("#nav [aria-current]")?.scrollIntoView({block:"nearest"});
 }
 
 function expandNavForTab(tab) {
@@ -2537,8 +2556,14 @@ function expandNavForTab(tab) {
 }
 
 function selectEditorTab(tab) {
-  activeTab = tab === "performance-settings" ? "performance" : tab;
-  if (tab === "performance-settings") expandedSettings.add("performance-overlay");
+  hotkeyCapture = null;
+  if (tab === "taskhotkeys") {
+    expandedSettings.add("keys-tasks");
+    tab = "hotkeys";
+  }
+  if (tab === "hotkeys" && activeTab !== "hotkeys") previousKeyPage = activeTab;
+  if (["crosshair", "image", "profiles"].includes(activeTab)) previousCrosshairPage = activeTab;
+  activeTab = tab;
   expandNavForTab(activeTab);
 }
 
@@ -2551,11 +2576,15 @@ function renderEditor() {
     crosshair: renderCrosshair,
     image: renderImage,
     hotkeys: renderHotkeys,
-    taskhotkeys: renderBattlePassHotkeys,
+    "position-settings": () => renderPlayerPosition(true),
+    "marker-settings": () => renderDayZ(true),
+    "treasure-settings": () => renderTreasures(true),
+    "task-settings": () => renderBattlePass(true),
     monitor: renderMonitor,
     dayz: renderDayZ,
     "player-position": renderPlayerPosition,
     performance: renderPerformance,
+    "performance-settings": renderPerformanceSettings,
     treasures: renderTreasures,
     account: renderAccount,
     tasks: renderBattlePass,
@@ -2564,10 +2593,12 @@ function renderEditor() {
   };
   const editor = document.getElementById("editor");
   const compact = activeTab !== "overview";
-  const scrollTop = compact && editor.dataset.page === activeTab ? editor.scrollTop : 0;
+  if (editor.dataset.page) pageScroll.set(editor.dataset.page, editor.scrollTop);
+  const scrollTop = pageScroll.get(activeTab) || 0;
   editor.dataset.page = activeTab;
   const sectionClass = compact ? "compact-settings" : "session";
   editor.innerHTML = `<div class="section active ${sectionClass}">${(sections[activeTab] || renderOverview)()}</div>`;
+  addSectionLinks(editor);
   if (compact) editor.scrollTop = scrollTop;
   syncPresetButtons();
   bindEditorEvents();
@@ -2584,12 +2615,12 @@ function syncPresetButtons() {
 function renderCrosshair() {
   const presets = [["classic", "Классика"], ["dot", "Точка"], ["compact", "Компакт"], ["thin", "Тонкий"],
     ["bold", "Жирный"], ["diamond", "Ромб"], ["crossdot", "Крест-точка"], ["t", "Т-форма"], ["x", "X"]];
-  return `<h2>Прицел</h2>
+  return `<h2>Оформление прицела</h2>
     <div class="field"><h3>Пресеты</h3><div class="actions">
       ${presets.map(([id, label]) => `<button class="action" data-preset="${id}">${label}</button>`).join("")}
     </div></div>
     ${check("Отображение прицела", "ProceduralEnabled")}
-    ${settingRow("Показывать только в DayZ", `<input type="checkbox" data-general-check="ShowOnlyInGame" ${state.config.ShowOnlyInGame ? "checked" : ""}>`)}
+    <div class="limit">Скрыть или показать оверлей ${keyHint("ToggleOverlay")}</div>
     ${color("Общий цвет прицела", "Color", true)}
     ${settingsDetails("crosshair-lines", "Перекрестие", `
       ${check("Перекрестие", "CrosshairEnabled")}
@@ -2642,7 +2673,7 @@ function renderWheel() {
     <p class="limit">Карта определяется по серверу. Без выбранного профиля отправки нет. Метку увидят участники профиля, даже если ваша позиция видна только вам.</p>
     <div class="actions"><button class="action" data-tab="player-position">Настроить GPS</button><button class="action" data-tab="treasures">Создать профиль в «Кладах»</button></div>
     <h3>Управление</h3>
-    ${settingRow("Удерживать для выбора", `<select data-wheel-key>${options(Array.from({length:12}, (_,i) => [i+1, "F"+(i+1)]), wheel.Key)}</select>`)}
+    <button class="action" data-tab="hotkeys" data-keys="wheel">Клавиша выбора · F${wheel.Key}</button>
     ${settingRow("Управление", `<select data-wheel-mode>${options(modes, wheel.Mode)}</select>`)}
     <p class="limit">${modes.find(([id]) => id === wheel.Mode)[2]} Отпустите F${wheel.Key} для подтверждения. Esc отменяет выбор. Назначьте свободную в игре клавишу.</p>
     <div class="actions"><button class="action primary" data-command="previewWheel">Проверить в Companion</button></div>
@@ -2656,17 +2687,10 @@ function renderWheel() {
 }
 
 function renderGeneral() {
-  const overlaySize = state.config.OverlayWindowSize;
+
   return `<h2>Общие</h2>
     ${settingRow("Запускать вместе с Windows", `<input type="checkbox" ${state.config.StartWithWindows ? "checked" : ""} data-general-check="StartWithWindows">`)}
     ${settingRow("Запускать свёрнутым в трей", `<input type="checkbox" ${state.config.StartMinimizedToTray ? "checked" : ""} data-general-check="StartMinimizedToTray">`)}
-    ${settingRow("Размер окна прицела", `<select data-overlay-size>
-      <option value="Compact200" ${overlaySize === "Compact200" ? "selected" : ""}>200 × 200 (по умолчанию)</option>
-      <option value="QuarterScreen" ${overlaySize === "QuarterScreen" ? "selected" : ""}>25% экрана</option>
-      <option value="HalfScreen" ${overlaySize === "HalfScreen" ? "selected" : ""}>50% экрана</option>
-      <option value="ThreeQuartersScreen" ${overlaySize === "ThreeQuartersScreen" ? "selected" : ""}>75% экрана</option>
-      <option value="FullScreen" ${overlaySize === "FullScreen" ? "selected" : ""}>100% экрана</option>
-    </select>`)}
     <div class="actions"><button class="action danger" data-command="exitApplication">Выйти из приложения</button></div>`;
 }
 
@@ -2692,15 +2716,14 @@ function renderImage() {
 
 function renderPerformance() {
   const settings = { ...(state.performanceDefaults || {}), ...(state.dayZ?.settings?.Performance || {}) };
-  const port = settings.QueryPort || 0;
-  const manualPort = port > 0 || queryPortDraft !== null;
   const metric = (label, key, status = "") => `<div class="field">
     <span>${label}</span><strong class="compact-value" data-performance-value="${key}">—</strong>
     ${status ? `<span class="limit" data-performance-value="${status}" data-performance-note></span>` : ""}
   </div>`;
-  return `<h2>Пинг и FPS</h2>
+  return `<h2>Мониторинг</h2>
     <div class="field">
       <label class="compact-row">Измерять пинг и FPS DayZ <input type="checkbox" data-performance-check="Enabled" ${settings.Enabled ? "checked" : ""}></label>
+      <label class="compact-row">Показывать оверлей <input type="checkbox" data-performance-check="ShowOverlay" ${settings.ShowOverlay ? "checked" : ""}></label>
       ${settings.Enabled ? '<span class="limit" data-performance-value="HelperStatus" data-performance-note></span>' : ""}
     </div>
     <div class="compact-metrics">
@@ -2711,13 +2734,20 @@ function renderPerformance() {
       ${settings.ShowJitter ? metric("Колебания пинга", "Jitter") : ""}
     </div>
     ${settings.ShowFrameGraph ? `<div class="field"><h3>Время кадра за последнюю минуту</h3><canvas data-performance-graph style="width:100%;height:110px"></canvas></div>` : ""}
-    ${settingsDetails("performance-overlay", "Оверлей FPS", renderPerformanceOverlay(settings))}
-    ${settingsDetails("performance-connection", "Сервер и опрос", `
-      <div class="field">
+    <div class="field"><h3>Подключение</h3>
         <div class="compact-row"><span>Текущий сервер</span><span class="compact-value" data-performance-value="Server">—</span></div>
         <div class="compact-row"><span>Сетевой адаптер</span><span class="compact-value" data-performance-value="Adapter">—</span></div>
         <div class="compact-row"><span>Адрес опроса</span><span class="compact-value" data-performance-value="Query">—</span></div>
-      </div>
+      </div>`;
+}
+
+function renderPerformanceSettings() {
+  const settings = { ...(state.performanceDefaults || {}), ...(state.dayZ?.settings?.Performance || {}) };
+  const port = settings.QueryPort || 0;
+  const manualPort = port > 0 || queryPortDraft !== null;
+  return `<h2>Настройки мониторинга</h2>
+    ${settingsDetails("performance-overlay", "Оверлей FPS и пинга", renderPerformanceOverlay(settings))}
+    ${settingsDetails("performance-connection", "Сервер и опрос", `
       <div class="field">
         <label class="compact-row">Порт опроса <select data-performance-port-mode>
           <option value="auto" ${manualPort ? "" : "selected"}>Автопоиск</option>
@@ -2741,7 +2771,6 @@ function renderPerformanceOverlay(s) {
   const color = (label, key) => `<label class="field compact-row">${label}<input type="color" data-performance-color="${key}" value="${s[key]}"></label>`;
   const monitors = (state.monitors || []).map(m => `<option value="${escapeHtml(m.DeviceName)}" ${m.DeviceName === s.MonitorDeviceName ? "selected" : ""}>${escapeHtml(m.DisplayName)}</option>`).join("");
   return `<div class="field">
-      ${check("Показывать оверлей", "ShowOverlay")}
       ${check("Показывать только в DayZ", "ShowOnlyInGame")}
     </div>
     ${settingsDetails("overlay-metrics", "Показатели", `<div class="field">
@@ -2996,7 +3025,7 @@ function renderAccount() {
     </div></div>${status}`;
 }
 
-function renderPlayerPosition() {
+function renderPlayerPosition(settingsOnly = false) {
   const data = state.playerPosition || {};
   const s = data.settings || {};
   const destination = data.destination;
@@ -3006,22 +3035,7 @@ function renderPlayerPosition() {
   const selectedShape = playerPositionShapes.find(item => item.id === s.IndicatorShape) || playerPositionShapes[0];
   const shapeOptions = playerPositionShapes.map(item => `<option value="${item.id}" ${item.id === selectedShape.id ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("");
   const status = !s.Enabled ? "Выключено" : s.Paused ? "На паузе" : "Включено";
-  return `<h2>Позиция игрока</h2>
-    <div class="field">
-      <div class="compact-row"><h3>Отслеживание</h3><span class="compact-value">${status}</span></div>
-      <label class="compact-row">Отслеживать позицию <input type="checkbox" data-position-enabled ${s.Enabled ? "checked" : ""}></label>
-      ${s.Enabled || s.Paused ? `<label class="compact-row">Пауза <input type="checkbox" data-position-paused ${s.Paused ? "checked" : ""}></label>` : ""}
-      <div class="compact-row"><span>Последняя позиция</span><span class="compact-value" data-player-position-last>—</span></div>
-    </div>
-    <div class="field"><label class="compact-row">Кому показывать позицию <select data-position-visibility>
-      <option value="private" ${!["public", "profiles"].includes(s.Visibility) ? "selected" : ""}>Только для меня</option>
-      <option value="public" ${s.Visibility === "public" ? "selected" : ""}>Всем на сайте</option>
-      <option value="profiles" ${s.Visibility === "profiles" ? "selected" : ""}>Выбранные профили</option>
-    </select></label>
-      <div class="limit">${s.Visibility === "public" ? "Позицию увидят все посетители карты." : s.Visibility === "profiles" ? "Позицию увидят участники выбранных серверных профилей." : "На сайте позицию увидите только вы на любом профиле этой карты. Войдите в тот же аккаунт в Companion и на сайте."}</div>
-      ${state.account && !state.account.user ? `<button class="action" data-tab="account">Войти в аккаунт</button>` : ""}
-      ${s.Visibility === "profiles" ? `<div class="position-profile-choices">${profiles.map(item => `<label><input type="checkbox" data-position-profile value="${escapeHtml(item.Id)}" ${selectedProfiles.has(item.Id) ? "checked" : ""}><span>${escapeHtml(item.Name)}</span></label>`).join("") || `<div class="limit">Нет доступных профилей для этой карты.</div>`}</div>` : ""}
-    </div>
+  if (settingsOnly) return `<h2>Настройки позиции</h2>
     <div class="field">
       <div class="compact-row"><h3>Область координат</h3><span class="limit">${s.HasRegion ? "Настроена" : "Не выбрана"}</span></div>
       <div class="actions"><button class="action primary" data-command="selectPlayerPositionRegion">Настроить область координат</button><button class="action" data-command="showPlayerPositionHint">Подсказка</button></div>
@@ -3048,13 +3062,38 @@ function renderPlayerPosition() {
         <div class="limit" data-player-position-ocr-result hidden></div>
         <div class="actions"><button class="action" data-command="testPlayerPosition">Тест распознавания</button><button class="action" data-command="openPlayerPositionDiagnostics" ${diagnostics ? "" : "disabled"}>Открыть диагностику OCR</button></div>
       </div>`)}`;
+  return `<h2>Позиция игрока</h2>
+    <div class="field">
+      <div class="compact-row"><h3>Отслеживание</h3><span class="compact-value">${status}</span></div>
+      <label class="compact-row">Отслеживать позицию <input type="checkbox" data-position-enabled ${s.Enabled ? "checked" : ""}></label>
+      ${s.Enabled || s.Paused ? `<label class="compact-row">Пауза <input type="checkbox" data-position-paused ${s.Paused ? "checked" : ""}></label>` : ""}
+      <div class="compact-row"><span>Последняя позиция</span><span class="compact-value" data-player-position-last>—</span></div>
+    </div>
+    <div class="field"><label class="compact-row">Кому показывать позицию <select data-position-visibility>
+      <option value="private" ${!["public", "profiles"].includes(s.Visibility) ? "selected" : ""}>Только для меня</option>
+      <option value="public" ${s.Visibility === "public" ? "selected" : ""}>Всем на сайте</option>
+      <option value="profiles" ${s.Visibility === "profiles" ? "selected" : ""}>Выбранные профили</option>
+    </select></label>
+      <div class="limit">${s.Visibility === "public" ? "Позицию увидят все посетители карты." : s.Visibility === "profiles" ? "Позицию увидят участники выбранных серверных профилей." : "На сайте позицию увидите только вы на любом профиле этой карты. Войдите в тот же аккаунт в Companion и на сайте."}</div>
+      ${state.account && !state.account.user ? `<button class="action" data-tab="account">Войти в аккаунт</button>` : ""}
+      ${s.Visibility === "profiles" ? `<div class="position-profile-choices">${profiles.map(item => `<label><input type="checkbox" data-position-profile value="${escapeHtml(item.Id)}" ${selectedProfiles.has(item.Id) ? "checked" : ""}><span>${escapeHtml(item.Name)}</span></label>`).join("") || `<div class="limit">Нет доступных профилей для этой карты.</div>`}</div>` : ""}
+    </div>
+    <div class="limit" data-player-position-error hidden></div>
+    ${!s.HasRegion ? '<button class="action primary" data-tab="position-settings">Настроить область координат</button>' : ""}`;
 }
 
-function renderTreasures() {
+function renderTreasures(settingsOnly = false) {
   const items = state.treasures?.captures || [];
   const readyItems = items.filter(item => Number.isInteger(item.X) && Number.isInteger(item.Z));
   const duplicateKeys = new Set(readyItems.map(item => `${item.X}:${item.Z}`).filter((key, _, all) => all.filter(value => value === key).length > 1));
   const errors = items.filter(item => item.Status === "Ambiguous");
+  if (settingsOnly) return `<h2>Настройки кладов</h2>
+      <div class="field"><h3>Файлы и диагностика OCR</h3>
+      <div class="actions">
+        <button class="action" data-command="openTreasureCapturesFolder">Открыть папку PNG</button>
+        <button class="action danger" data-treasure="clear" ${items.length ? "" : "disabled"}>Очистить все</button>
+        ${errors.length ? `<button class="action" data-treasure="clearErrors">Удалить ошибки OCR (${errors.length})</button>` : ""}
+      </div></div>`;
   const selected = items.find(item => item.Id === selectedTreasureId) || items[0];
   if ((selected?.Id ?? null) !== selectedTreasureId) {
     selectedTreasureId = selected?.Id ?? null;
@@ -3109,7 +3148,7 @@ function renderTreasures() {
   const preview = treasurePreviewUri ? `<div class="treasure-image-modal" data-treasure-preview-close><img src="${escapeHtml(treasurePreviewUri)}" alt="Скриншот уведомления"></div>` : "";
   const controls = `<div class="compact-stack">
     <div class="field">
-      <div class="actions"><button class="action primary" data-command="captureTreasure" ${state.treasures?.selecting ? "disabled" : ""}>Выделить область уведомления</button></div>
+      <div class="actions"><button class="action primary" data-command="captureTreasure" ${state.treasures?.selecting ? "disabled" : ""}>Выделить область уведомления</button> ${keyHint("CaptureTreasure")}</div>
       ${queue}${feedback}
     </div>
     <div class="field"><h3>Захваты</h3>
@@ -3117,13 +3156,6 @@ function renderTreasures() {
     </div>
     ${destinationUi}
     ${createProfile}
-    ${settingsDetails("treasure-diagnostics", "Горячая клавиша, OCR и файлы", `
-      <div class="field"><div class="compact-row"><span>Горячая клавиша захвата</span><button class="action" data-hotkey="CaptureTreasure">${displayHotkey(state.config.Hotkeys.CaptureTreasure)}</button></div>${hotkeyRegistrationWarning("CaptureTreasure")}</div>
-      <div class="actions">
-        <button class="action" data-command="openTreasureCapturesFolder">Открыть папку PNG</button>
-        <button class="action danger" data-treasure="clear" ${items.length ? "" : "disabled"}>Очистить все</button>
-        ${errors.length ? `<button class="action" data-treasure="clearErrors">Удалить ошибки OCR (${errors.length})</button>` : ""}
-      </div>`)}
   </div>`;
   if (!selected) return `<h2>Клады</h2>${controls}`;
 
@@ -3173,32 +3205,125 @@ function syncTreasureCaptureLayout() {
   });
 }
 
-function renderHotkeys() {
-  const keys = [
-    ["ToggleOverlay", "Показать или скрыть"],
-    ["PreviousProfile", "Предыдущий профиль"],
-    ["NextProfile", "Следующий профиль"],
-    ["OpacityUp", "Прозрачность больше"],
-    ["OpacityDown", "Прозрачность меньше"],
-    ["SizeUp", "Размер больше"],
-    ["SizeDown", "Размер меньше"]
-  ];
-  return renderHotkeyRows("Горячие клавиши", keys);
+const sectionLinks = [
+  ["player-position", "position-settings", "Позиция"],
+  ["dayz", "marker-settings", "Метки"],
+  ["performance", "performance-settings", "Мониторинг"],
+  ["treasures", "treasure-settings", "Клады", "treasures"],
+  ["tasks", "task-settings", "Задания", "tasks"],
+  ["crosshair", "monitor", "Прицел", "crosshair"]
+];
+const pageScroll = new Map();
+let previousKeyPage = "";
+let previousCrosshairPage = "crosshair";
+
+function addSectionLinks(editor) {
+  const page = ["image", "profiles"].includes(activeTab) ? "crosshair" : activeTab;
+  const link = sectionLinks.find(([main, settings]) => page === main || page === settings);
+  const title = editor.querySelector("h2");
+  if (!title || (!link && page !== "hotkeys")) return;
+  let actions = "";
+  if (link) {
+    const [main, settings, label, keys] = link;
+    if (keys) actions += `<button class="action" data-tab="hotkeys" data-keys="${keys}">Горячие клавиши</button>`;
+    actions += page === main
+      ? `<button class="action" data-tab="${settings}">${icon("application")} Настройки</button>`
+      : `<button class="action" data-tab="${main === "crosshair" ? previousCrosshairPage : main}">← ${label}</button>`;
+  } else if (previousKeyPage) {
+    actions = `<button class="action" data-tab="${previousKeyPage}">← Назад</button>`;
+  }
+  const header = document.createElement("div");
+  header.className = "section-tools";
+  title.replaceWith(header);
+  header.append(title);
+  header.insertAdjacentHTML("beforeend", `<div class="actions">${actions}</div>`);
 }
 
-function renderHotkeyRows(title, keys) {
-  return `<h2>${title}</h2>` + keys.map(([key, label]) =>
-    `<div class="field"><div class="compact-row"><span>${label}</span><div class="actions">
-      <button class="action" data-hotkey="${key}">${displayHotkey(state.config.Hotkeys[key])}</button>
-      <button class="action" data-hotkey-clear="${key}">Очистить</button>
-    </div></div>${hotkeyRegistrationWarning(key)}</div>`).join("");
+const keyGroups = {
+  crosshair: ["Прицел", {
+    ToggleOverlay: "Показать или скрыть прицел",
+    PreviousProfile: "Предыдущий профиль",
+    NextProfile: "Следующий профиль",
+    OpacityUp: "Увеличить непрозрачность",
+    OpacityDown: "Уменьшить непрозрачность",
+    SizeUp: "Увеличить размер",
+    SizeDown: "Уменьшить размер"
+  }],
+  tasks: ["Задания", {
+    ToggleBattlePassOverlay: "Показать или скрыть оверлей",
+    ScanBattlePass: "Считать экран",
+    ToggleBattlePassDescriptions: "Свернуть или развернуть описания"
+  }],
+  treasures: ["Клады", { CaptureTreasure: "Захватить уведомление" }],
+  wheel: ["Колесо меток", { Wheel: "Удерживать для выбора" }]
+};
+
+function keyHint(key) {
+  const binding = state.config.Hotkeys[key];
+  return `<kbd>${escapeHtml(displayHotkey(binding))}</kbd>`;
+}
+
+function resetKeys(group) {
+  const title = group === "all" ? "всех разделов" : `раздела «${keyGroups[group][0]}»`;
+  if (!confirm(`Восстановить стандартные клавиши для ${title}?`)) return;
+  update(config => {
+    for (const [id, [, keys]] of Object.entries(keyGroups)) {
+      if (group !== "all" && group !== id) continue;
+      for (const key of Object.keys(keys)) {
+        if (key === "Wheel") config.Wheel.Key = 4;
+        else config.Hotkeys[key] = clone(defaultHotkeys[key]);
+      }
+    }
+  });
+}
+
+function renderHotkeys() {
+  const { Hotkeys, Wheel } = state.config;
+  const labels = Object.assign({}, ...Object.values(keyGroups).map(([, keys]) => keys));
+  const names = Object.keys(labels);
+  const shortcut = key => key === "Wheel" ? `F${Wheel.Key}` : displayHotkey(Hotkeys[key]);
+  const conflicts = key => names.filter(other => other !== key && shortcut(key) !== "Отключено" && shortcut(other) === shortcut(key));
+  const row = key => {
+    const matches = conflicts(key);
+    const warning = matches.length
+      ? `<div class="limit hotkey-warning">Совпадает с действием «${matches.map(other => labels[other]).join("», «")}»</div>`
+      : hotkeyRegistrationWarning(key);
+    const control = key === "Wheel"
+      ? `<select data-wheel-key aria-label="Клавиша колеса меток">${Array.from({ length: 12 }, (_, i) =>
+          `<option value="${i+1}" ${i+1 === Wheel.Key ? "selected" : ""}>F${i+1}</option>`).join("")}</select>
+          <button class="action" data-wheel-default>По умолчанию</button>`
+      : `<button class="action key-binding" data-hotkey="${key}">${hotkeyCapture === key ? "Нажмите сочетание…" : escapeHtml(shortcut(key))}</button>
+         <button class="action" data-hotkey-default="${key}">По умолчанию</button>
+         <button class="action" data-hotkey-clear="${key}">Очистить</button>`;
+    return `<div class="key-row"><div class="compact-row"><span>${labels[key]}</span><div class="actions">${control}</div></div>${warning}</div>`;
+  };
+  return `<h2>Горячие клавиши</h2>
+    <div class="section-tools"><span class="limit">Нажмите на сочетание и введите новое. Esc отменяет ввод.</span>
+    <button class="action" data-reset-keys="all">Сбросить все</button></div>` +
+    Object.entries(keyGroups).map(([id, [title, actions]]) => {
+      const keys = Object.keys(actions);
+      const issues = keys.filter(key => conflicts(key).length || state.hotkeyErrors?.[key]).length;
+      const badge = issues ? `<span class="hotkey-warning"> · Проверьте клавиши (${issues})</span>` : "";
+      const reset = keys.length > 1 ? `<button class="action" data-reset-keys="${id}">Сбросить группу</button>` : "";
+      const note = id === "wheel" ? `<div class="limit">Для отключения откройте <button class="action" data-tab="wheel">Колесо меток</button></div>` : "";
+      return settingsDetails("keys-" + id, `${title} <span class="limit">· ${keys.length}</span>${badge}`, keys.map(row).join("") + note + reset);
+    }).join("");
 }
 
 function renderMonitor() {
+  const overlaySize = state.config.OverlayWindowSize;
   const value = state.config.TargetMonitorDeviceName || "";
   const options = (state.monitors || []).map(m => `<option value="${escapeHtml(m.DeviceName)}" ${m.DeviceName === value ? "selected" : ""}>${escapeHtml(m.DisplayName)}</option>`).join("");
-  return `
-    <h2>Монитор</h2>
+  return `<h2>Настройки прицела</h2>
+    ${settingRow("Размер окна прицела", `<select data-overlay-size>
+      <option value="Compact200" ${overlaySize === "Compact200" ? "selected" : ""}>200 × 200 (по умолчанию)</option>
+      <option value="QuarterScreen" ${overlaySize === "QuarterScreen" ? "selected" : ""}>25% экрана</option>
+      <option value="HalfScreen" ${overlaySize === "HalfScreen" ? "selected" : ""}>50% экрана</option>
+      <option value="ThreeQuartersScreen" ${overlaySize === "ThreeQuartersScreen" ? "selected" : ""}>75% экрана</option>
+      <option value="FullScreen" ${overlaySize === "FullScreen" ? "selected" : ""}>100% экрана</option>
+    </select>`)}
+    ${settingRow("Показывать только в DayZ", `<input type="checkbox" data-general-check="ShowOnlyInGame" ${state.config.ShowOnlyInGame ? "checked" : ""}>`)}
+    <h3>Монитор</h3>
     ${settingRow("Целевой монитор", `<select id="monitorSelect">${options}</select>`)}
     <div class="actions">
       <button class="action" data-command="refreshMonitors">Обновить мониторы</button>
@@ -3231,7 +3356,7 @@ function renderManualTaskRow(task, isNew = false) {
   </div>`;
 }
 
-function renderBattlePass() {
+function renderBattlePass(settingsOnly = false) {
   const bp = state.battlePass || { settings: {}, snapshot: { Tasks: [] } };
   const s = bp.settings;
   const tasks = bp.snapshot?.Tasks || [];
@@ -3272,11 +3397,60 @@ function renderBattlePass() {
   const hasSeparateSettings = sections.some(section =>
     !section.scan.UseShared || Object.values(section.scan.Pages ?? {}).some(page => page?.UseSection === false));
   const taskResults = tasks.map(task => `<li class="compact-row"><div><div>${escapeHtml(task.Title)}</div><div class="limit">${escapeHtml(task.PageName ?? "")}</div></div><span class="compact-value">${escapeHtml(task.Completed ? "Готово" : task.ProgressText || "—")}</span></li>`).join("");
+  if (settingsOnly) return `<h2>Настройки заданий</h2>
+  ${settingsDetails("tasks-scan-layout", "Страницы и количество заданий", `
+    <div class="field compact-stack">
+      <h3>Общие настройки</h3>
+      ${pageCountInput("SharedPageCount", sharedPages)}
+      <div class="compact-row"><span>Заданий на странице · ${sharedTasks}</span><button class="action" data-command="calibrateBattlePassZones">Настроить зоны</button></div>
+      ${hasSeparateSettings ? '<div class="actions"><button class="action" data-bp-share-all>Применить общие ко всем</button></div>' : ""}
+    </div>
+    ${sections.map(section => `<div class="field compact-stack">
+      ${settingRow(section.name, `<select data-bp-sharing="${section.key}Scan"><option value="shared" ${section.scan.UseShared ? "selected" : ""}>Общие</option><option value="own" ${section.scan.UseShared ? "" : "selected"}>Отдельные</option></select>`)}
+      ${section.scan.UseShared ? "" : `
+        ${pageCountInput(`${section.key}Scan.PageCount`, section.pages)}
+        <div class="compact-row"><span>Заданий на странице по умолчанию · ${section.taskCount}</span><button class="action" data-command="calibrateBattlePassZones:${section.key}">Настроить зоны</button></div>`}
+      ${renderPageSettings(section)}
+    </div>`).join("")}
+    ${settingRow("Страница для горячей клавиши", `<select data-bp-select="CapturePage">${sections.map(section =>
+      `<optgroup label="${section.name}">${Array.from({ length: section.pages }, (_, index) => {
+        const key = `${section.key}:${index + 1}`;
+        return `<option value="${key}" ${s.CapturePage === key ? "selected" : ""}>Страница ${index + 1}</option>`;
+      }).join("")}</optgroup>`).join("")}</select>`)}
+  `)}
+  ${settingsDetails("tasks-overlay", "Оверлей заданий", `
+    ${taskCheck("Показывать только в DayZ", "ShowOnlyInGame")}
+    ${taskCheck("Показывать выполненные", "ShowCompleted")}
+    ${taskCheck("Показывать сезонные", "ShowSeasonal")}
+    ${taskCheck(`Показывать описания ${keyHint("ToggleBattlePassDescriptions")}`, "ShowTaskDescriptions")}
+    ${taskCheck("Перемещение и изменение размера", "OverlayEditingEnabled")}
+    ${settingRow("Монитор", `<select data-bp-select="MonitorDeviceName">${monitorOptions}</select>`)}
+    ${taskNumber("Ширина, px", "Width", 220, 900, 360)}
+    ${taskNumber("Высота, px", "Height", 92, 850, 470)}
+    ${taskNumber("Размер шрифта", "FontSize", 9, 28, 14)}
+    ${taskNumber("Непрозрачность", "Opacity", 40, 255, 230)}
+    <div class="field compact-row">
+      <label for="bp-accent">Цвет акцента</label>
+      <div class="bp-accent">
+        <input id="bp-accent" type="color" value="${accent}" title="Выбрать цвет">
+        <input id="bp-hex" type="text" value="${accent}" required pattern="#?[0-9A-Fa-f]{6}" spellcheck="false"
+          aria-label="HEX-код цвета" title="Шесть шестнадцатеричных цифр, например #00E2ED">
+        <button class="action" data-bp-classic-accent title="Вернуть прежний цвет заданий #FFA500">Классический оранжевый</button>
+        <button class="action" data-bp-reset-accent title="Вернуть бирюзовый цвет">Сбросить</button>
+      </div>
+    </div>
+    <div class="actions"><button class="action" data-command="resetBattlePassOverlayBounds">Сбросить положение и размер оверлея</button></div>`)}
+  ${settingsDetails("tasks-diagnostics", "Зоны захвата и диагностика", `
+    ${taskCheck("Сохранять отладочный снимок", "SaveDebugScreenshot")}
+    <div class="actions">
+      <button class="action" data-command="showBattlePassDebug">Открыть отладочный снимок</button>
+      <button class="action danger" data-command="clearBattlePass">Очистить данные</button>
+    </div>`)}`;
   return `<h2>Отслеживание заданий</h2>
     <div class="settings-workspace">
       <div class="compact-stack">
         <div class="field"><h3>Сканирование Battle Pass</h3>
-          <div class="limit">Откройте нужную страницу заданий в DayZ.</div>
+          <div class="limit">Откройте нужную страницу заданий в DayZ. Считать экран ${keyHint("ScanBattlePass")}</div>
           ${sections.map(section => {
             const selected = Math.min(battlePassSelectedPages.get(section.key) ?? 1, section.pages);
             return `<div class="compact-row" data-bp-scan-row="${section.key}">
@@ -3290,70 +3464,13 @@ function renderBattlePass() {
           ${updated ? `<div class="limit">Обновлено ${updated}</div>` : ""}
         </div>
         <div class="field"><h3>Распознанные задания</h3>${taskResults ? `<ul class="task-result-list">${taskResults}</ul>` : '<div class="limit">Пока нет распознанных заданий.</div>'}</div>
-        ${settingsDetails("tasks-scan-layout", "Страницы и количество заданий", `
-          <div class="field compact-stack">
-            <h3>Общие настройки</h3>
-            ${pageCountInput("SharedPageCount", sharedPages)}
-            <div class="compact-row"><span>Заданий на странице · ${sharedTasks}</span><button class="action" data-command="calibrateBattlePassZones">Настроить зоны</button></div>
-            ${hasSeparateSettings ? '<div class="actions"><button class="action" data-bp-share-all>Применить общие ко всем</button></div>' : ""}
-          </div>
-          ${sections.map(section => `<div class="field compact-stack">
-            ${settingRow(section.name, `<select data-bp-sharing="${section.key}Scan"><option value="shared" ${section.scan.UseShared ? "selected" : ""}>Общие</option><option value="own" ${section.scan.UseShared ? "" : "selected"}>Отдельные</option></select>`)}
-            ${section.scan.UseShared ? "" : `
-              ${pageCountInput(`${section.key}Scan.PageCount`, section.pages)}
-              <div class="compact-row"><span>Заданий на странице по умолчанию · ${section.taskCount}</span><button class="action" data-command="calibrateBattlePassZones:${section.key}">Настроить зоны</button></div>`}
-            ${renderPageSettings(section)}
-          </div>`).join("")}
-          ${settingRow("Страница для горячей клавиши", `<select data-bp-select="CapturePage">${sections.map(section =>
-            `<optgroup label="${section.name}">${Array.from({ length: section.pages }, (_, index) => {
-              const key = `${section.key}:${index + 1}`;
-              return `<option value="${key}" ${s.CapturePage === key ? "selected" : ""}>Страница ${index + 1}</option>`;
-            }).join("")}</optgroup>`).join("")}</select>`)}
-        `)}
-        ${settingsDetails("tasks-overlay", "Оверлей заданий", `
-          ${taskCheck("Показывать оверлей", "OverlayVisible")}
-          ${taskCheck("Показывать только в DayZ", "ShowOnlyInGame")}
-          ${taskCheck("Показывать выполненные", "ShowCompleted")}
-          ${taskCheck("Показывать сезонные", "ShowSeasonal")}
-          ${taskCheck("Показывать описания", "ShowTaskDescriptions")}
-          ${taskCheck("Перемещение и изменение размера", "OverlayEditingEnabled")}
-          ${settingRow("Монитор", `<select data-bp-select="MonitorDeviceName">${monitorOptions}</select>`)}
-          ${taskNumber("Ширина, px", "Width", 220, 900, 360)}
-          ${taskNumber("Высота, px", "Height", 92, 850, 470)}
-          ${taskNumber("Размер шрифта", "FontSize", 9, 28, 14)}
-          ${taskNumber("Непрозрачность", "Opacity", 40, 255, 230)}
-          <div class="field compact-row">
-            <label for="bp-accent">Цвет акцента</label>
-            <div class="bp-accent">
-              <input id="bp-accent" type="color" value="${accent}" title="Выбрать цвет">
-              <input id="bp-hex" type="text" value="${accent}" required pattern="#?[0-9A-Fa-f]{6}" spellcheck="false"
-                aria-label="HEX-код цвета" title="Шесть шестнадцатеричных цифр, например #00E2ED">
-              <button class="action" data-bp-classic-accent title="Вернуть прежний цвет заданий #FFA500">Классический оранжевый</button>
-              <button class="action" data-bp-reset-accent title="Вернуть бирюзовый цвет">Сбросить</button>
-            </div>
-          </div>
-          <div class="actions"><button class="action" data-command="resetBattlePassOverlayBounds">Сбросить положение и размер оверлея</button></div>`)}
-        ${settingsDetails("tasks-diagnostics", "Зоны захвата и диагностика", `
-          ${taskCheck("Сохранять отладочный снимок", "SaveDebugScreenshot")}
-          <div class="actions">
-            <button class="action" data-command="showBattlePassDebug">Открыть отладочный снимок</button>
-            <button class="action danger" data-command="clearBattlePass">Очистить данные</button>
-          </div>`)}
+        ${taskCheck(`Показывать оверлей ${keyHint("ToggleBattlePassOverlay")}`, "OverlayVisible")}
       </div>
       <section class="field settings-side"><h3>Личные задачи</h3>
         ${(bp.manualTasks || []).map(task => renderManualTaskRow(task)).join("") || '<div class="limit">Личных задач пока нет.</div>'}
         ${renderManualTaskRow({ Title: "", Current: 0, Target: "" }, true)}
       </section>
     </div>`;
-}
-
-function renderBattlePassHotkeys() {
-  const keys = [
-    ["ToggleBattlePassOverlay", "Показать или скрыть оверлей"],
-    ["ScanBattlePass", "Считать экран"],
-    ["ToggleBattlePassDescriptions", "Свернуть/развернуть описания"]
-  ];
-  return renderHotkeyRows("Горячие клавиши заданий", keys);
 }
 
 function renderProfiles() {
@@ -3367,6 +3484,7 @@ function renderProfiles() {
   return `
     <h2>Профили</h2>
     ${settingRow("Активный профиль", `<select id="profileSelect" class="profile-select">${profileOptions}</select>`)}
+    <div class="limit">Предыдущий профиль ${keyHint("PreviousProfile")} · Следующий профиль ${keyHint("NextProfile")}</div>
     <div class="field"><h3>Профили для редактирования</h3><div class="profile-list">${list}</div></div>
     ${text("Название профиля", "profileName", selected.Name)}
     <div class="actions">
@@ -3378,7 +3496,7 @@ function renderProfiles() {
   `;
 }
 
-function renderDayZ() {
+function renderDayZ(settingsOnly = false) {
   const settings = state.dayZ.settings;
   const status = state.dayZ.status;
   const path = status.PrivateMarkersPath || settings.PrivateMarkersPath || "Не найден";
@@ -3396,9 +3514,12 @@ function renderDayZ() {
       : "DayZ запущен. Загружайте метки на экране выбора персонажа или после закрытия игры.")
     : "DayZ не запущен.";
   const actionDisabled = dayZStatusPending ? "disabled" : "";
-  return `<h2>Метки DayZ</h2>
-    <div class="settings-workspace">
-      <div class="compact-stack">
+  const apiStatus = `<div class="field">
+            <div class="compact-row"><span>Статус API</span><span class="compact-value">${escapeHtml(status.ServiceStatus)}</span></div>
+            <div class="compact-row"><span>Адрес</span><span class="compact-value">${escapeHtml(address)}</span></div>
+            <div class="limit">${escapeHtml(status.LastOperation || "Операций с метками пока не было.")}</div>
+          </div>`;
+  if (settingsOnly) return `<h2>Настройки меток</h2>
         <div class="field">
           <div class="compact-row compact-control"><h3>Файл меток</h3><span class="compact-value">${escapeHtml(path)}</span></div>
           <div class="limit">${fileState}</div>
@@ -3407,8 +3528,6 @@ function renderDayZ() {
           <div class="actions">
             <button class="action primary" data-command="selectDayZMarkersFile">Выбрать файл</button>
             <button class="action" data-command="clearDayZMarkersFile" ${actionDisabled}>Искать автоматически</button>
-            <button class="action" data-command="refreshDayZStatus" ${actionDisabled}>Проверить</button>
-            <button class="action" data-command="openDayZMarkersFolder">Открыть папку</button>
           </div>
         </div>
         ${settingRow("Запрещать запись при запущенном DayZ", `<input type="checkbox" ${settings.BlockWritesWhenDayZRunning ? "checked" : ""} data-dayz-check="BlockWritesWhenDayZRunning">`)}
@@ -3417,16 +3536,26 @@ function renderDayZ() {
           ${settingRow("Хранить, дней", `<input type="number" min="1" max="3650" value="${settings.BackupMaxAgeDays}" data-dayz-number="BackupMaxAgeDays">`)}
           <div class="field"><h3>Последние копии</h3><div class="update-status">${backupList}</div></div>`)}
         ${settingsDetails("markers-api", "Подключение и API", `
-          <div class="field">
-            <div class="compact-row"><span>Статус API</span><span class="compact-value">${escapeHtml(status.ServiceStatus)}</span></div>
-            <div class="compact-row"><span>Адрес</span><span class="compact-value">${escapeHtml(address)}</span></div>
-            <div class="limit">${escapeHtml(status.LastOperation || "Операций с метками пока не было.")}</div>
-          </div>
+        ${apiStatus}
           ${settingRow("Автоматически выбирать порт", `<input type="checkbox" ${settings.AutoPort ? "checked" : ""} data-dayz-check="AutoPort">`)}
           ${settings.AutoPort ? "" : settingRow("Порт API", `<input type="number" min="1" max="65535" value="${settings.Port}" data-dayz-number="Port">`)}
           ${settingRow("Разрешить localhost:8000", `<input type="checkbox" ${settings.AllowDevelopmentOrigin ? "checked" : ""} data-dayz-check="AllowDevelopmentOrigin">`)}
           <div class="actions"><button class="action" data-command="openRuntimeLog">Открыть журнал</button></div>
-          <div class="limit">DayZ-Map.ru Companion не аффилирован и не авторизован Bohemia Interactive a.s. DAYZ является товарным знаком Bohemia Interactive a.s.</div>`)}
+          <div class="limit">DayZ-Map.ru Companion не аффилирован и не авторизован Bohemia Interactive a.s. DAYZ является товарным знаком Bohemia Interactive a.s.</div>`)}`;
+  return `<h2>Синхронизация меток</h2>
+    <div class="settings-workspace">
+      <div class="compact-stack">
+        <div class="field">
+          <div class="compact-row compact-control"><h3>Файл меток</h3><span class="compact-value">${escapeHtml(path)}</span></div>
+          <div class="limit">${fileState}</div>
+          <div class="limit">${dayZWarning}</div>
+          ${dayZActionFeedback ? `<div class="limit" role="status">${escapeHtml(dayZActionFeedback)}</div>` : ""}
+          <div class="actions">
+            <button class="action" data-command="refreshDayZStatus" ${actionDisabled}>Проверить</button>
+            <button class="action" data-command="openDayZMarkersFolder">Открыть папку</button>
+          </div>
+        </div>
+        ${apiStatus}
       </div>
       <section class="field settings-side"><h3>Метки текущего сервера</h3>
         <div class="session-marker-list" data-session-markers></div>
@@ -3785,18 +3914,20 @@ function bindEditorEvents() {
   document.querySelectorAll("[data-image]").forEach(button => {
     button.addEventListener("click", () => updateProfile(p => mutateImage(p.ImageLayer, button.dataset.image)));
   });
+  document.querySelectorAll("[data-reset-keys]").forEach(button => button.addEventListener("click", () => resetKeys(button.dataset.resetKeys)));
+  document.querySelector("[data-wheel-default]")?.addEventListener("click", () => update(config => config.Wheel.Key = 4));
   document.querySelectorAll("[data-hotkey]").forEach(button => {
     button.addEventListener("click", () => {
       hotkeyCapture = button.dataset.hotkey;
-      button.textContent = "Нажмите сочетание...";
+      renderEditor();
     });
   });
   const positionSetting = () => {
     const profileOptions = Array.from(document.querySelectorAll("[data-position-profile]"));
     return ({
     ...(state.playerPosition?.settings || {}),
-    Enabled: document.querySelector("[data-position-enabled]")?.checked || false,
-    Paused: document.querySelector("[data-position-paused]")?.checked || false,
+    Enabled: document.querySelector("[data-position-enabled]")?.checked ?? state.playerPosition?.settings?.Enabled ?? false,
+    Paused: document.querySelector("[data-position-paused]")?.checked ?? state.playerPosition?.settings?.Paused ?? false,
     AutoSelectMap: true,
     MapId: state.playerPosition?.settings?.MapId || "",
     ProfileId: "",
@@ -3804,17 +3935,17 @@ function bindEditorEvents() {
     ProfileIds: profileOptions.length
       ? profileOptions.filter(input => input.checked).map(input => input.value)
       : (state.playerPosition?.settings?.ProfileIds || []),
-    MarkerName: document.querySelector("[data-position-name]")?.value || "",
+    MarkerName: document.querySelector("[data-position-name]")?.value ?? state.playerPosition?.settings?.MarkerName ?? "",
     MarkerType: "player",
-    IndicatorShape: document.querySelector("[data-position-shape]")?.value || "triangle",
-    MarkerColor: document.querySelector("[data-position-color]")?.value || "#3498db",
+    IndicatorShape: document.querySelector("[data-position-shape]")?.value ?? state.playerPosition?.settings?.IndicatorShape ?? "triangle",
+    MarkerColor: document.querySelector("[data-position-color]")?.value ?? state.playerPosition?.settings?.MarkerColor ?? "#3498db",
     CenterOnPlayer: document.querySelector("[data-position-center]")?.checked ?? state.playerPosition?.settings?.CenterOnPlayer ?? false,
     KeepZoom: document.querySelector("[data-position-keep-zoom]")?.checked ?? state.playerPosition?.settings?.KeepZoom ?? true,
     CenteringZoom: Math.max(2, Math.min(12, Math.round(Number(document.querySelector("[data-position-zoom]")?.value ?? state.playerPosition?.settings?.CenteringZoom ?? 8)))),
     ShowLabel: true,
     LabelContent: "name",
-    MarkerSize: Math.max(16, Math.min(48, Math.round(Number(document.querySelector("[data-position-size]")?.value || 32)))),
-    IntervalSeconds: Math.max(0.5, Math.min(300, Math.round(Number(document.querySelector("[data-position-interval]")?.value || 1) * 2) / 2))
+    MarkerSize: Math.max(16, Math.min(48, Math.round(Number(document.querySelector("[data-position-size]")?.value ?? state.playerPosition?.settings?.MarkerSize ?? 32)))),
+    IntervalSeconds: Math.max(0.5, Math.min(300, Math.round(Number(document.querySelector("[data-position-interval]")?.value ?? state.playerPosition?.settings?.IntervalSeconds ?? 1) * 2) / 2))
     });
   };
   const savePlayerPositionSettings = (refreshEditor = false, selectionChanged = false) => {
@@ -3828,7 +3959,9 @@ function bindEditorEvents() {
   };
   const debouncePlayerPositionSettings = () => {
     clearTimeout(playerPositionSettingsTimer);
-    playerPositionSettingsTimer = setTimeout(savePlayerPositionSettings, 180);
+    const next = positionSetting();
+    state.playerPosition.settings = next;
+    playerPositionSettingsTimer = setTimeout(() => post({ type: "updatePlayerPositionSettings", settings: next, selectionChanged: false }), 180);
   };
   document.querySelectorAll("[data-position-enabled], [data-position-paused], [data-position-center], [data-position-keep-zoom]").forEach(input => input.addEventListener("change", () => savePlayerPositionSettings(true)));
   document.querySelectorAll("[data-position-interval], [data-position-zoom], [data-position-size]").forEach(input => input.addEventListener("change", () => savePlayerPositionSettings(true)));
@@ -3980,15 +4113,6 @@ function bindEditorEvents() {
     });
   }
   document.querySelectorAll("[data-hotkey-clear]").forEach(button => {
-    if (button.previousElementSibling?.dataset?.hotkeyDefault === button.dataset.hotkeyClear) return;
-    const defaultButton = document.createElement("button");
-    defaultButton.className = "action";
-    defaultButton.type = "button";
-    defaultButton.dataset.hotkeyDefault = button.dataset.hotkeyClear;
-    defaultButton.textContent = String.fromCharCode(1055, 1086, 32, 1091, 1084, 1086, 1083, 1095, 1072, 1085, 1080, 1102);
-    button.before(defaultButton);
-  });
-  document.querySelectorAll("[data-hotkey-clear]").forEach(button => {
     button.addEventListener("click", () => update(config => config.Hotkeys[button.dataset.hotkeyClear].Enabled = false));
   });
   document.querySelectorAll("[data-hotkey-default]").forEach(button => {
@@ -4131,9 +4255,17 @@ function normalizeKey(event) {
   return event.key.length === 1 ? event.key.toUpperCase() : event.key;
 }
 
+document.addEventListener("pointerdown", () => {
+  if (!hotkeyCapture) return;
+  const button = document.querySelector(`[data-hotkey="${hotkeyCapture}"]`);
+  if (button) button.textContent = displayHotkey(state.config.Hotkeys[hotkeyCapture]);
+  hotkeyCapture = null;
+});
+
 document.addEventListener("keydown", event => {
   if (!hotkeyCapture) return;
   event.preventDefault();
+  if (event.key === "Escape") { hotkeyCapture = null; renderEditor(); return; }
   const key = normalizeKey(event);
   if (["Control", "Alt", "Shift", "Meta"].includes(key)) return;
   const target = hotkeyCapture;
@@ -4166,8 +4298,11 @@ document.addEventListener("click", event => {
   }
   const tab = event.target.closest("[data-tab]");
   if (tab) {
+    const group = tab.dataset.keys;
+    if (group) expandedSettings.add("keys-" + group);
     selectEditorTab(tab.dataset.tab);
     render();
+    if (group) document.querySelector(`[data-settings-disclosure="keys-${group}"]`)?.scrollIntoView({block:"nearest"});
     if (activeTab === "updates" && !state.update) {
       post({ type: "command", name: "checkUpdate" });
     }
@@ -4240,18 +4375,19 @@ document.addEventListener("click", event => {
 
 function refreshPlayerPositionStatus() {
   const last = document.querySelector("[data-player-position-last]");
-  if (!last) return;
+  const error = document.querySelector("[data-player-position-error]");
+  if (!error) return;
   const data = state.playerPosition || {};
   const settings = data.settings || {};
-  last.textContent = Number.isInteger(settings.LastX) ? `X ${settings.LastX} · Y ${settings.LastY} · Z ${settings.LastZ}` : "—";
-  document.querySelector("[data-player-position-sent]").textContent = settings.LastSentAt ? new Date(settings.LastSentAt).toLocaleString() : "—";
-  document.querySelector("[data-player-position-errors]").textContent = settings.ConsecutiveErrors || 0;
-  const error = document.querySelector("[data-player-position-error]");
+  if (last) last.textContent = Number.isInteger(settings.LastX) ? `X ${settings.LastX} · Y ${settings.LastY} · Z ${settings.LastZ}` : "—";
   const message = settings.LastError || (settings.Enabled ? data.feedback : "") || "";
   error.textContent = message;
   error.hidden = !message;
   error.classList.toggle("hotkey-warning", Boolean(settings.LastError));
   const result = document.querySelector("[data-player-position-ocr-result]");
+  if (!result) return;
+  document.querySelector("[data-player-position-sent]").textContent = settings.LastSentAt ? new Date(settings.LastSentAt).toLocaleString() : "—";
+  document.querySelector("[data-player-position-errors]").textContent = settings.ConsecutiveErrors || 0;
   result.hidden = !data.diagnostics;
   if (data.diagnostics) {
     const { Recognized, RawText } = data.diagnostics;

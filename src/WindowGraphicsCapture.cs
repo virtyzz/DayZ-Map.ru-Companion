@@ -13,7 +13,53 @@ namespace CrosshairMarker;
 
 internal sealed record CapturedWindowImage(Bitmap Image, Rectangle ClientBounds, DateTimeOffset MeasuredAt) : IDisposable
 {
-    public void Dispose() => Image.Dispose();
+    internal CaptureBitmapPool? Pool { get; init; }
+    private int released;
+    internal CapturedWindowImage Transfer()
+    {
+        ObjectDisposedException.ThrowIf(Interlocked.Exchange(ref released, 1) != 0, this);
+        return new(Image, ClientBounds, MeasuredAt) { Pool = Pool };
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref released, 1) != 0) return;
+        if (Pool is null) Image.Dispose();
+        else Pool.Return(Image);
+    }
+}
+
+// One spare CPU surface per capture session. A late OCR result can return it after shutdown.
+internal sealed class CaptureBitmapPool : IDisposable
+{
+    private readonly object sync = new();
+    private Bitmap? spare;
+    private bool closed;
+    public Bitmap Rent(Size size)
+    {
+        lock (sync)
+        {
+            var image = spare;
+            spare = null;
+            if (image?.Size == size) return image;
+            image?.Dispose();
+            return new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);
+        }
+    }
+
+    public void Return(Bitmap image)
+    {
+        lock (sync)
+        {
+            if (closed || spare is not null) image.Dispose();
+            else spare = image;
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (sync) { closed = true; spare?.Dispose(); spare = null; }
+    }
 }
 
 // Windows owns the capture session. No desktop screenshots, hooks, or game-process access.
@@ -151,7 +197,9 @@ internal static class WindowGraphicsCapture
 
     private sealed class NativeSession : IDisposable
     {
-        private IntPtr device, context;
+        private IntPtr device, context, staging;
+        private Size stagingSize;
+        private readonly CaptureBitmapPool bitmaps = new();
         private IDirect3DDevice? graphicsDevice;
         private GraphicsCaptureItem? item;
         private Direct3D11CaptureFramePool? pool;
@@ -233,13 +281,13 @@ internal static class WindowGraphicsCapture
                 var measuredAt = utcNow - (now - frame.SystemRelativeTime);
                 var region = clientRegion ?? new Rectangle(Point.Empty, window.ClientBounds.Size);
                 var crop = GetSurfaceRegion(region, window.ClientBounds, frameBounds, new Size(size.Width, size.Height));
-                var bitmap = ReadPixels(device, context, frame.Surface, crop);
+                var bitmap = ReadPixels(device, context, frame.Surface, crop, ref staging, ref stagingSize, bitmaps);
                 if (GameWindowActivity.GetVisibleWindowState(window.Handle) != window)
                 {
                     bitmap.Dispose();
                     throw Unavailable();
                 }
-                return new CapturedWindowImage(bitmap, window.ClientBounds, measuredAt);
+                return new CapturedWindowImage(bitmap, window.ClientBounds, measuredAt) { Pool = bitmaps };
             }
             throw new DayZCompanionException("Нет свежего изображения игры. Повторите попытку после возвращения в DayZ.");
         }
@@ -250,7 +298,7 @@ internal static class WindowGraphicsCapture
             finally
             {
                 try { pool?.Dispose(); }
-                finally { graphicsDevice?.Dispose(); Release(ref context); Release(ref device); }
+                finally { bitmaps.Dispose(); Release(ref staging); graphicsDevice?.Dispose(); Release(ref context); Release(ref device); }
             }
             session = null; pool = null; graphicsDevice = null;
         }
@@ -315,9 +363,12 @@ internal static class WindowGraphicsCapture
         finally { Release(ref inspectable); Release(ref dxgi); }
     }
 
-    private static Bitmap ReadPixels(IntPtr device, IntPtr context, IDirect3DSurface surface, Rectangle crop)
+    [DllImport("kernel32.dll", EntryPoint = "RtlMoveMemory")]
+    private static extern void CopyMemory(IntPtr target, IntPtr source, nuint count);
+
+    private static Bitmap ReadPixels(IntPtr device, IntPtr context, IDirect3DSurface surface, Rectangle crop, ref IntPtr staging, ref Size stagingSize, CaptureBitmapPool bitmaps)
     {
-        IntPtr access = IntPtr.Zero, texture = IntPtr.Zero, staging = IntPtr.Zero;
+        IntPtr access = IntPtr.Zero, texture = IntPtr.Zero;
         var mapped = false;
         try
         {
@@ -330,23 +381,27 @@ internal static class WindowGraphicsCapture
             description.Width = (uint)crop.Width; description.Height = (uint)crop.Height;
             description.MipLevels = description.ArraySize = 1;
             description.Usage = 3; description.BindFlags = description.MiscFlags = 0; description.CpuAccessFlags = 0x20000;
-            Marshal.ThrowExceptionForHR(Method<CreateTexture>(device, 5)(device, ref description, IntPtr.Zero, out staging));
+            if (staging == IntPtr.Zero || stagingSize != crop.Size)
+            {
+                Release(ref staging);
+                Marshal.ThrowExceptionForHR(Method<CreateTexture>(device, 5)(device, ref description, IntPtr.Zero, out staging));
+                stagingSize = crop.Size;
+            }
             var box = new TextureBox { Left = (uint)crop.Left, Top = (uint)crop.Top, Right = (uint)crop.Right, Bottom = (uint)crop.Bottom, Back = 1 };
             Method<CopyRegion>(context, 46)(context, staging, 0, 0, 0, 0, texture, 0, ref box);
-            Marshal.ThrowExceptionForHR(Method<MapTexture>(context, 14)(context, staging, 0, 1, 0, out var memory));
-            mapped = true;
-            var bitmap = new Bitmap(crop.Width, crop.Height, PixelFormat.Format32bppArgb);
+            // Overlap CPU destination setup with the queued GPU copy. Map only on the capture
+            // thread and only for this sample, never read the previous frame to avoid a wait.
+            var bitmap = bitmaps.Rent(crop.Size);
             try
             {
                 var data = bitmap.LockBits(new Rectangle(Point.Empty, bitmap.Size), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
                 try
                 {
-                    var row = new byte[checked(crop.Width * 4)];
+                    Marshal.ThrowExceptionForHR(Method<MapTexture>(context, 14)(context, staging, 0, 1, 0, out var memory));
+                    mapped = true;
+                    var bytes = checked(crop.Width * 4);
                     for (var y = 0; y < crop.Height; y++)
-                    {
-                        Marshal.Copy(IntPtr.Add(memory.Data, checked(y * (int)memory.RowPitch)), row, 0, row.Length);
-                        Marshal.Copy(row, 0, IntPtr.Add(data.Scan0, y * data.Stride), row.Length);
-                    }
+                        CopyMemory(data.Scan0 + y * data.Stride, memory.Data + checked(y * (int)memory.RowPitch), (nuint)bytes);
                 }
                 finally { bitmap.UnlockBits(data); }
                 return bitmap;
@@ -356,7 +411,7 @@ internal static class WindowGraphicsCapture
         finally
         {
             if (mapped) Method<UnmapTexture>(context, 15)(context, staging, 0);
-            Release(ref staging); Release(ref texture); Release(ref access);
+            Release(ref texture); Release(ref access);
         }
     }
 

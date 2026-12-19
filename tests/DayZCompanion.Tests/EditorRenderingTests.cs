@@ -149,7 +149,26 @@ internal static class EditorRenderingTests
                                     throw new Error('Bundled OCR displayed manual setup controls on ' + tab);
                                 result.push({ tab, heading });
                             }
-                            window.DayZMapCompanion.openTab('wheel');
+                            window.DayZMapCompanion.openTab('treasures');
+                            document.querySelector('[data-keys="treasures"]').click();
+                            if (activeTab !== 'hotkeys' || !document.querySelector('[data-settings-disclosure="keys-treasures"]').open
+                                || document.querySelectorAll('[data-hotkey]').length !== 11
+                                || document.querySelector('[data-wheel-key]').options.length !== 12)
+                                throw new Error('Hotkey navigation or action inventory failed');
+                            const capture = () => document.querySelector('[data-hotkey="CaptureTreasure"]');
+                            capture().click();
+                            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'F' + state.config.Wheel.Key }));
+                            if (!capture().closest('.key-row').querySelector('.hotkey-warning'))
+                                throw new Error('Wheel conflict missing');
+                            document.querySelector('[data-hotkey-clear="CaptureTreasure"]').click();
+                            if (state.config.Hotkeys.CaptureTreasure.Enabled) throw new Error('Hotkey clear failed');
+                            document.querySelector('[data-hotkey-default="CaptureTreasure"]').click();
+                            if (capture().textContent !== 'Ctrl+Alt+F7') throw new Error('Hotkey reset failed');
+                            document.querySelector('.section-tools [data-tab="treasures"]').click();
+                            if (activeTab !== 'treasures') throw new Error('Hotkey return failed');
+                            window.DayZMapCompanion.openTab('dayz');
+                            const markerGroup = document.querySelector('#nav [data-tab="dayz"]').closest('.nav-group');
+                            markerGroup.querySelector('[data-tab="wheel"]').click();
                             if (document.querySelectorAll('[data-wheel-slot]').length !== 8 ||
                                 document.querySelector('[data-wheel-mode]').options.length !== 4)
                                 throw new Error('Missing wheel controls');
@@ -169,7 +188,7 @@ internal static class EditorRenderingTests
                             document.querySelector('[data-wheel-reset]').click();
                             if (state.config.Wheel.Mode !== 'keys' || state.config.Wheel.Labels.join() !== state.wheelDefaults.join())
                                 throw new Error('Wheel reset failed');
-                            window.DayZMapCompanion.openTab('tasks');
+                            window.DayZMapCompanion.openTab('task-settings');
                             const accentPicker = () => document.getElementById('bp-accent');
                             const accentHex = () => document.getElementById('bp-hex');
                             accentPicker().value = '#bd72ff';
@@ -189,7 +208,12 @@ internal static class EditorRenderingTests
                                 throw new Error('Classic orange accent not restored');
                             document.querySelector('[data-bp-reset-accent]').click();
                             if (accentHex().value !== '#00E2ED') throw new Error('Default accent not restored');
-                            const battlePassPageCount = section => document.querySelector(`[data-bp-scan-row="${section}"] select`)?.options.length ?? 1;
+                            const battlePassPageCount = section => {
+                                window.DayZMapCompanion.openTab('tasks');
+                                const count = document.querySelector(`[data-bp-scan-row="${section}"] select`)?.options.length ?? 1;
+                                window.DayZMapCompanion.openTab('task-settings');
+                                return count;
+                            };
                             if (battlePassPageCount('Daily') !== 3 || battlePassPageCount('Weekly') !== 4 || battlePassPageCount('Seasonal') !== 3)
                                 throw new Error('Configured page counts did not reach the scan controls');
                             const seasonalMode = document.querySelector('[data-bp-sharing="SeasonalScan"]');
@@ -260,7 +284,17 @@ internal static class EditorRenderingTests
                                     throw new Error('Offline marker actions should be enabled in ' + tab);
                             }
                             state.dayZ.status = fileStatus;
-                            window.DayZMapCompanion.openTab('performance');
+                            window.DayZMapCompanion.openTab('overview');
+                            document.querySelector('[data-tab="performance"]').click();
+                            if (activeTab !== 'performance' || document.querySelector('[data-performance-port-mode]'))
+                                throw new Error('Overview did not open monitoring');
+                            for (const key of ['Fps', 'Ping', 'Server', 'Adapter', 'Query'])
+                                if (!document.querySelector(`[data-performance-value="${key}"]`)) throw new Error('Missing metric ' + key);
+                            for (const key of ['Enabled', 'ShowOverlay'])
+                                if (!document.querySelector(`[data-performance-check="${key}"]`)) throw new Error('Missing switch ' + key);
+                            document.querySelector('.section-tools [data-tab="performance-settings"]').click();
+                            if (activeTab !== 'performance-settings' || document.querySelector('[data-performance-check="ShowOverlay"]'))
+                                throw new Error('Monitoring settings navigation failed');
                             if (document.querySelector('[data-settings-disclosure="performance-overlay"]').open
                                 || document.querySelector('[data-settings-disclosure="performance-connection"]').open)
                                 throw new Error('Advanced performance settings should start collapsed');
@@ -283,13 +317,15 @@ internal static class EditorRenderingTests
                             manualPortMode.dispatchEvent(new Event('change'));
                             if (state.dayZ.settings.Performance.QueryPort !== 0 || !document.querySelector('[data-performance-port-form]').hidden)
                                 throw new Error('Automatic query port was not restored');
+                            document.querySelector('.section-tools [data-tab="performance"]').click();
+                            if (activeTab !== 'performance') throw new Error('Monitoring return failed');
                             window.DayZMapCompanion.openTab('crosshair');
                             if (document.querySelector('[data-select="CrosshairShape"]').value !== '6'
                                 || document.querySelector('[data-select="DotShape"]').value !== '2')
                                 throw new Error('Saved shape names do not match their settings controls');
                             for (const [tab, selector, readValue] of [
-                                ['crosshair', '[data-general-check="ShowOnlyInGame"]', () => state.config.ShowOnlyInGame],
-                                ['tasks', '[data-bp-check="ShowOnlyInGame"]', () => state.battlePass.settings.ShowOnlyInGame],
+                                ['monitor', '[data-general-check="ShowOnlyInGame"]', () => state.config.ShowOnlyInGame],
+                                ['task-settings', '[data-bp-check="ShowOnlyInGame"]', () => state.battlePass.settings.ShowOnlyInGame],
                                 ['performance-settings', '[data-performance-check="ShowOnlyInGame"]', () => state.dayZ.settings.Performance.ShowOnlyInGame]
                             ]) {
                                 window.DayZMapCompanion.openTab(tab);
@@ -301,13 +337,14 @@ internal static class EditorRenderingTests
                                 if (readValue() !== expected || document.querySelector(selector).checked !== expected)
                                     throw new Error('DayZ visibility setting did not update: ' + tab);
                             }
-                            window.DayZMapCompanion.openTab('player-position');
+                            window.DayZMapCompanion.openTab('position-settings');
                             if (document.querySelector('[data-settings-disclosure="position-display"]').open
                                 || document.querySelector('[data-settings-disclosure="position-diagnostics"]').open
                                 || document.querySelector('[data-command="selectPlayerPositionRegion"]').closest('details'))
                                 throw new Error('Position settings did not prioritize capture setup');
                             if (document.querySelector('[data-position-map], [data-position-auto-map], [data-position-label], [data-position-label-content]'))
                                 throw new Error('Removed position settings are still present');
+                            window.DayZMapCompanion.openTab('player-position');
                             state.openTab = null;
                             const lastPosition = document.querySelector('[data-player-position-last]');
                             const lastTracking = { ...state.playerPosition.settings, LastX: 4150, LastY: 12, LastZ: 6110 };
@@ -334,7 +371,7 @@ internal static class EditorRenderingTests
                         using var report = JsonDocument.Parse(result);
                         if (!report.RootElement.GetProperty("ok").GetBoolean()) throw new Exception(result);
                         var tabs = report.RootElement.GetProperty("tabs").GetArrayLength();
-                        if (tabs != 16) throw new Exception($"Expected 16 tabs, rendered {tabs}");
+                        if (tabs != 20) throw new Exception($"Expected 20 tabs, rendered {tabs}");
                         Console.WriteLine($"  Rendered {tabs} editor tabs, map connected: {connected}");
                     }
                     form.ClientSize = new System.Drawing.Size(1060, 900);

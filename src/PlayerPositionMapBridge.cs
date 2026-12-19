@@ -13,7 +13,7 @@ internal sealed class PlayerPositionMapBridge(Func<TreasureDestinationSession>? 
     public event Action<PlayerPositionUpdate>? Delivered;
     public event Action<TreasureDestinationSession>? SessionChanged;
     public event Action? PositionQueued;
-
+    public event Action? StateChanged;
     public void SetSession(TreasureDestinationSession value, long? claimedAt = null)
     {
         if (string.IsNullOrWhiteSpace(value.SessionId) || value.SessionId.Length < 20) throw new DayZCompanionException("Недействительный идентификатор сеанса карты.");
@@ -70,6 +70,7 @@ internal sealed class PlayerPositionMapBridge(Func<TreasureDestinationSession>? 
     {
         lock (sync)
         {
+            if (trackingEnabled == enabled && (enabled || (latest is null && pending is null))) return;
             trackingEnabled = enabled;
             if (!enabled)
             {
@@ -82,6 +83,7 @@ internal sealed class PlayerPositionMapBridge(Func<TreasureDestinationSession>? 
                 feedback = null;
             }
         }
+        StateChanged?.Invoke();
     }
 
     public void Queue(PlayerPositionTrackingSettings settings, PlayerPosition position, PerformanceSnapshot? server = null)
@@ -112,29 +114,32 @@ internal sealed class PlayerPositionMapBridge(Func<TreasureDestinationSession>? 
     }
     public void UpdateSettings(PlayerPositionTrackingSettings settings)
     {
+        lock (sync) ApplySettings(settings);
+        StateChanged?.Invoke();
+    }
+
+    private void ApplySettings(PlayerPositionTrackingSettings settings)
+    {
         settings.Normalize();
-        lock (sync)
+        ExpireUnsafe();
+        publication = new(settings.MapId, settings.Visibility, settings.ProfileIds.ToArray());
+        if (latest is not null && latest.MapId != settings.MapId) { latest = null; pending = null; }
+        if (localDestination is not null && latest?.Visibility == "private" && settings.Visibility != "private")
+        { latest = null; pending = null; feedback = null; }
+        if (!trackingEnabled || latest is null || (localDestination is null && session?.SessionId != latest.SessionId) || latest.MapId != settings.MapId) return;
+        var updated = latest with
         {
-            ExpireUnsafe();
-            publication = new(settings.MapId, settings.Visibility, settings.ProfileIds.ToArray());
-            if (latest is not null && latest.MapId != settings.MapId) { latest = null; pending = null; }
-            if (localDestination is not null && latest?.Visibility == "private" && settings.Visibility != "private")
-            { latest = null; pending = null; feedback = null; }
-            if (!trackingEnabled || latest is null || (localDestination is null && session?.SessionId != latest.SessionId) || latest.MapId != settings.MapId) return;
-            var updated = latest with
-            {
-                Template = new TreasureMarkerTemplate(settings.MarkerName, settings.IndicatorShape, settings.MarkerColor),
-                CenterOnPlayer = settings.CenterOnPlayer, KeepZoom = settings.KeepZoom, CenteringZoom = settings.CenteringZoom,
-                ShowLabel = settings.ShowLabel, MarkerSize = settings.MarkerSize, LabelContent = settings.LabelContent,
-                Visibility = settings.Visibility,
-                ProfileIds = (latest.ProfileIds ?? []).SequenceEqual(settings.ProfileIds) ? latest.ProfileIds : settings.ProfileIds.ToArray(),
-                IntervalSeconds = settings.IntervalSeconds, AutoSelectMap = settings.AutoSelectMap
-            };
-            if (updated == latest) return;
-            latest = pending = updated;
-            if (localDestination is not null && updated.Visibility == "private")
-                feedback = "Позиция обновлена на этом ПК.";
-        }
+            Template = new TreasureMarkerTemplate(settings.MarkerName, settings.IndicatorShape, settings.MarkerColor),
+            CenterOnPlayer = settings.CenterOnPlayer, KeepZoom = settings.KeepZoom, CenteringZoom = settings.CenteringZoom,
+            ShowLabel = settings.ShowLabel, MarkerSize = settings.MarkerSize, LabelContent = settings.LabelContent,
+            Visibility = settings.Visibility,
+            ProfileIds = (latest.ProfileIds ?? []).SequenceEqual(settings.ProfileIds) ? latest.ProfileIds : settings.ProfileIds.ToArray(),
+            IntervalSeconds = settings.IntervalSeconds, AutoSelectMap = settings.AutoSelectMap
+        };
+        if (updated == latest) return;
+        latest = pending = updated;
+        if (localDestination is not null && updated.Visibility == "private")
+            feedback = "Позиция обновлена на этом ПК.";
     }
     public void Acknowledge(string sessionId, string trackingId, bool success, string message)
     {

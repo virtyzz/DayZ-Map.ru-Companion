@@ -26,6 +26,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
     private readonly PlayerPositionMapBridge playerPositionMapBridge;
     private readonly PlayerPositionCaptureService playerPositionCaptureService;
     private readonly PlayerPositionTrackingController playerPositionTracker;
+    private readonly PositionCheckpoint positionCheckpoint;
     private readonly CompanionAccount account;
     private readonly CompanionPositionSync positionSync;
     private readonly PerformanceHelperClient performanceMonitor;
@@ -122,6 +123,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         ApplyMeasurementSettings();
         playerPositionMapBridge.SetTrackingEnabled(dayZSettings.PlayerPositionTracking.Enabled && !dayZSettings.PlayerPositionTracking.Paused);
         playerPositionMapBridge.UpdateSettings(dayZSettings.PlayerPositionTracking);
+        positionCheckpoint = new PositionCheckpoint(playerPositionSettingsSync, () => dayZSettingsStore.Save(dayZSettings));
         playerPositionMapBridge.Delivered += update =>
         {
             lock (playerPositionSettingsSync)
@@ -129,7 +131,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
                 if (!string.Equals(dayZSettings.PlayerPositionTracking.TrackingId, update.TrackingId, StringComparison.Ordinal)) return;
                 dayZSettings.PlayerPositionTracking.LastSentAt = DateTimeOffset.Now;
                 dayZSettings.PlayerPositionTracking.LastError = "";
-                dayZSettingsStore.Save(dayZSettings);
+                positionCheckpoint.MarkDirty();
             }
         };
         playerPositionTracker = new PlayerPositionTrackingController(playerPositionCaptureService, playerPositionMapBridge, () =>
@@ -145,6 +147,8 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
                 if (current.LastSentAt > settings.LastSentAt) settings.LastSentAt = current.LastSentAt;
                 // Keep configuration edited during capture; merge only runtime
                 // results and the automatically resolved destination map.
+                var configurationChanged = current.MapId != settings.MapId ||
+                    (!current.RegionRelativeToWindow && settings.RegionRelativeToWindow);
                 current.SelectMap(settings.MapId);
                 if (!current.RegionRelativeToWindow && settings.RegionRelativeToWindow) current.CopyRegionFrom(settings);
                 current.LastX = settings.LastX;
@@ -153,8 +157,12 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
                 current.LastSentAt = settings.LastSentAt;
                 current.LastError = settings.LastError;
                 current.ConsecutiveErrors = settings.ConsecutiveErrors;
-                playerPositionMapBridge.UpdateSettings(current);
-                dayZSettingsStore.Save(dayZSettings);
+                if (configurationChanged)
+                {
+                    playerPositionMapBridge.UpdateSettings(current);
+                    dayZSettingsStore.Save(dayZSettings);
+                }
+                else positionCheckpoint.MarkDirty();
             }
         }, () => performanceMonitor.Snapshot);
         if (DayZSettingsMigration.ApplyLegacyWindowBounds(config, dayZSettings))
@@ -704,6 +712,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         {
             ShutdownStep("player position tracker", () => playerPositionTracker.Dispose());
             ShutdownStep("Companion account synchronization", () => positionSync.Dispose());
+            ShutdownStep("position checkpoint", positionCheckpoint.Dispose);
             ShutdownStep("player position capture", () => playerPositionCaptureService.Dispose());
             ShutdownStep("performance monitor", () => performanceMonitor.Dispose());
             ShutdownStep("performance overlay", () => performanceOverlay.Dispose());
