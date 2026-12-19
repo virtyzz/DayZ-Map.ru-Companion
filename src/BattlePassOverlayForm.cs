@@ -939,6 +939,13 @@ internal sealed class BattlePassOverlayForm : Form
         if (resizeEdges.HasFlag(ResizeEdges.Right)) right = Math.Clamp(right + deltaX, left + 220, left + 900);
         if (resizeEdges.HasFlag(ResizeEdges.Top)) top = Math.Clamp(top + deltaY, bottom - 850, bottom - 92);
         if (resizeEdges.HasFlag(ResizeEdges.Bottom)) bottom = Math.Clamp(bottom + deltaY, top + 92, top + 850);
+        if (placementArea.Contains(resizeStartBounds))
+        {
+            left = Math.Max(left, placementArea.Left);
+            right = Math.Min(right, placementArea.Right);
+            top = Math.Max(top, placementArea.Top);
+            bottom = Math.Min(bottom, placementArea.Bottom);
+        }
         Bounds = Rectangle.FromLTRB(left, top, right, bottom);
         ConstrainToVirtualDesktop();
         settings.Width = Width;

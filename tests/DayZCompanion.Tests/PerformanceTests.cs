@@ -15,6 +15,7 @@ internal static class PerformanceTests
     {
         var reply = A2sQueryClient.Parse(Reply(), 55);
         Check(reply.GamePort == 2206 && reply.Name == "Test DayZ", "Game port/name parsed incorrectly");
+        Check(reply.Players == 1 && reply.Capacity == 40, "A2S player counts are missing");
         Check(reply.MapName == "ChernarusPlus", "A2S map name was discarded");
         foreach (var bytes in new[] { new byte[] { 255, 255, 255, 255, 0x41 }, Reply()[..^1],
                      Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(Reply()).Replace("dayz", "rust")) })
@@ -192,6 +193,7 @@ internal static class PerformanceTests
         var loaded = JsonSerializer.Deserialize<DayZCompanionSettings>(JsonSerializer.Serialize(original))!;
         var copy = new DayZCompanionSettings();
         copy.CopyFrom(loaded);
+        Check(!loaded.Performance.EditingEnabled, "An old overlay editing session must not resume on launch");
         Check(JsonSerializer.Serialize(copy.Performance) == JsonSerializer.Serialize(original.Performance), "Overlay preferences lost during save/copy");
         loaded.Performance.FontSize = 12;
         Check(copy.Performance.FontSize == 22, "Cloned preferences share state");

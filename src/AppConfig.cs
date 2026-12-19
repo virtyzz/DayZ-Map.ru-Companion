@@ -5,11 +5,15 @@ namespace CrosshairMarker;
 
 internal sealed class AppConfig
 {
+    public EditorPreferences Interface { get; set; } = new();
     public bool OverlayVisible { get; set; } = true;
     public bool ShowOnlyInGame { get; set; }
     public bool StartWithWindows { get; set; }
     public bool StartMinimizedToTray { get; set; } = true;
     public string? TargetMonitorDeviceName { get; set; }
+    public int AimOffsetX { get; set; }
+    public int AimOffsetY { get; set; }
+    public int AimScale { get; set; } = 100;
     public OverlayWindowSize OverlayWindowSize { get; set; } = OverlayWindowSize.Compact200;
     public string? EditorMonitorDeviceName { get; set; }
     public EditorWindowBounds? EditorWindowBounds { get; set; }
@@ -47,6 +51,8 @@ internal sealed class AppConfig
             Profiles.Add(CrosshairProfile.Default());
         }
 
+        Interface ??= new();
+        Interface.Normalize();
         Hotkeys ??= new HotkeyBindings();
         Hotkeys.Normalize();
         Wheel ??= new();
@@ -57,6 +63,9 @@ internal sealed class AppConfig
             ScanBattlePassHotkeyResetApplied = true;
         }
 
+        AimOffsetX = Math.Clamp(AimOffsetX, -16000, 16000);
+        AimOffsetY = Math.Clamp(AimOffsetY, -16000, 16000);
+        AimScale = Math.Clamp(AimScale, 25, 400);
         if (!Enum.IsDefined(OverlayWindowSize))
         {
             OverlayWindowSize = OverlayWindowSize.Compact200;
@@ -102,9 +111,11 @@ internal sealed class AppConfig
     {
         OverlayVisible = OverlayVisible,
         ShowOnlyInGame = ShowOnlyInGame,
+        Interface = Interface with { Pages = new(Interface.Pages), Colors = [.. Interface.Colors], HiddenMetrics = [.. Interface.HiddenMetrics] },
         StartWithWindows = StartWithWindows,
         StartMinimizedToTray = StartMinimizedToTray,
         TargetMonitorDeviceName = TargetMonitorDeviceName,
+        AimOffsetX = AimOffsetX, AimOffsetY = AimOffsetY, AimScale = AimScale,
         OverlayWindowSize = OverlayWindowSize,
         EditorMonitorDeviceName = EditorMonitorDeviceName,
         EditorWindowBounds = EditorWindowBounds?.Clone(),

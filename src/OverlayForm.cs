@@ -18,6 +18,8 @@ internal sealed class OverlayForm : Form
     private readonly Func<GameWindowState?> getGameWindow;
     private CrosshairProfile profile = CrosshairProfile.Default();
     private string? targetMonitorDeviceName;
+    private int aimScale = 100;
+    private Point aimOffset, drawingOffset;
     private OverlayWindowSize windowSize = OverlayWindowSize.Compact200;
     private DateTime lastWatchdogLogUtc = DateTime.MinValue;
     private bool showOverlay;
@@ -63,6 +65,8 @@ internal sealed class OverlayForm : Form
     {
         targetMonitorDeviceName = config.TargetMonitorDeviceName;
         windowSize = config.OverlayWindowSize;
+        aimOffset = new Point(config.AimOffsetX, config.AimOffsetY);
+        aimScale = config.AimScale;
         showOverlay = config.OverlayVisible;
         BoundToGame = config.ShowOnlyInGame;
         visibilityTimer.Enabled = showOverlay && BoundToGame;
@@ -72,8 +76,16 @@ internal sealed class OverlayForm : Form
         UpdateLayeredBitmap();
     }
 
+    private bool layoutActive;
+    public void SetLayoutActive(bool active)
+    {
+        layoutActive = active;
+        RefreshVisibility();
+    }
+
     private void RefreshVisibility()
     {
+        if (layoutActive) { Hide(); return; }
         if (!showOverlay)
         {
             Hide();
@@ -91,8 +103,13 @@ internal sealed class OverlayForm : Form
         if (TopMost != topmost) TopMost = topmost;
         var area = game?.ClientBounds ?? MonitorInfo.ResolveScreen(targetMonitorDeviceName).Bounds;
         var bounds = GetOverlayBounds(area);
+        var previousOffset = drawingOffset;
+        drawingOffset = new Point(
+            area.Left + (area.Width - bounds.Width)/2 + Math.Clamp(aimOffset.X, -area.Width/2, area.Width/2) - bounds.Left,
+            area.Top + (area.Height - bounds.Height)/2 + Math.Clamp(aimOffset.Y, -area.Height/2, area.Height/2) - bounds.Top);
         if (Bounds != bounds) Bounds = bounds;
         if (!Visible) { Show(); UpdateLayeredBitmap(); }
+        else if (previousOffset != drawingOffset) UpdateLayeredBitmap();
         if (game is not null && !GameWindowActivity.PlaceAboveGame(this, game)) Hide();
     }
 
@@ -136,7 +153,7 @@ internal sealed class OverlayForm : Form
 
         try
         {
-            using var bitmap = CrosshairRenderer.RenderBitmap(ClientSize, profile);
+            using var bitmap = CrosshairRenderer.RenderBitmap(ClientSize, profile, aimScale, drawingOffset);
             if (!BoundToGame) ClearOutsideWorkingArea(bitmap, MonitorInfo.ResolveScreen(targetMonitorDeviceName));
             ApplyLayeredBitmap(bitmap);
         }
@@ -213,11 +230,11 @@ internal sealed class OverlayForm : Form
 
         if (scale == 0.0)
         {
-            var compactWidth = Math.Min(bounds.Width, 200);
-            var compactHeight = Math.Min(bounds.Height, 200);
+            var compactWidth = Math.Min(bounds.Width, Math.Max(200, 2 * aimScale));
+            var compactHeight = Math.Min(bounds.Height, Math.Max(200, 2 * aimScale));
             return new Rectangle(
-                bounds.Left + (bounds.Width - compactWidth) / 2,
-                bounds.Top + (bounds.Height - compactHeight) / 2,
+                bounds.Left + Math.Clamp((bounds.Width - compactWidth) / 2 + aimOffset.X, 0, bounds.Width - compactWidth),
+                bounds.Top + Math.Clamp((bounds.Height - compactHeight) / 2 + aimOffset.Y, 0, bounds.Height - compactHeight),
                 compactWidth,
                 compactHeight);
         }
@@ -225,8 +242,8 @@ internal sealed class OverlayForm : Form
         var width = Math.Max(1, (int)Math.Round(bounds.Width * scale));
         var height = Math.Max(1, (int)Math.Round(bounds.Height * scale));
         return new Rectangle(
-            bounds.Left + (bounds.Width - width) / 2,
-            bounds.Top + (bounds.Height - height) / 2,
+            bounds.Left + Math.Clamp((bounds.Width - width) / 2 + aimOffset.X, 0, bounds.Width - width),
+            bounds.Top + Math.Clamp((bounds.Height - height) / 2 + aimOffset.Y, 0, bounds.Height - height),
             width,
             height);
     }

@@ -7,7 +7,7 @@ using System.Text.Json;
 
 namespace CrosshairMarker;
 
-internal sealed record A2sReply(double? Milliseconds, string Name, int? GamePort, string MapName = "");
+internal sealed record A2sReply(double? Milliseconds, string Name, int? GamePort, string MapName = "", int? Players = null, int? Capacity = null);
 
 internal sealed class A2sQueryClient : IDisposable
 {
@@ -114,6 +114,7 @@ internal sealed class A2sQueryClient : IDisposable
         ReadString();
         if (!string.Equals(folder, "dayz", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Query-порт принадлежит другой игре");
+        var counts = position + 2;
         position += 9; // AppID, players, max players, bots, type, environment, visibility, VAC
         if (position >= packet.Length) throw new InvalidDataException("Неполный ответ A2S_INFO");
         ReadString(); // version
@@ -123,7 +124,7 @@ internal sealed class A2sQueryClient : IDisposable
             if (position + 2 > packet.Length) throw new InvalidDataException("Неполный EDF-порт");
             gamePort = BinaryPrimitives.ReadUInt16LittleEndian(packet.AsSpan(position, 2));
         }
-        return new A2sReply(elapsed, name, gamePort, mapName);
+        return new A2sReply(elapsed, name, gamePort, mapName, packet[counts], packet[counts+1]);
     }
 
     internal static List<int> PortsFromSteam(JsonElement root, IPEndPoint game)

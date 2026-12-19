@@ -9,7 +9,7 @@ using Microsoft.Web.WebView2.WinForms;
 
 namespace CrosshairMarker;
 
-internal sealed class EditorForm : Form
+internal sealed partial class EditorForm : Form
 {
     private const int CaptionStyle = 0x00C00000;
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -60,8 +60,10 @@ internal sealed class EditorForm : Form
     protected override bool ShowWithoutActivation => restoringAfterCapture;
     private string? treasureFeedback;
 
+    public event Action<bool>? OverlayVisibilityChanged;
     public event Action<AppConfig>? ConfigChanged;
     public event Action? WheelPreviewRequested;
+    public event Action<LiveLayoutForm.Piece>? LiveLayoutRequested;
     public event Action<string?>? MonitorChanged;
     public event Action<EditorWindowBounds>? EditorBoundsChanged;
     public event Action? ExitRequested;
@@ -319,6 +321,9 @@ internal sealed class EditorForm : Form
 
             switch (type)
             {
+                case "interface":
+                    await HandleInterfaceAsync(root);
+                    break;
                 case "ready":
                     webReady = true;
                     var shouldRefreshUpdates = pendingTab == "updates";
@@ -328,6 +333,9 @@ internal sealed class EditorForm : Form
                     {
                         await RefreshUpdateInfoAsync(false);
                     }
+                    break;
+                case "overlayVisibility":
+                    OverlayVisibilityChanged?.Invoke(root.GetProperty("visible").GetBoolean());
                     break;
                 case "updateConfig":
                     ApplyConfigFromWeb(root.GetProperty("config"));
@@ -384,6 +392,8 @@ internal sealed class EditorForm : Form
                     HandleWindowCommand(root.GetProperty("name").GetString());
                     break;
             }
+            if (type is "updateConfig" or "updateDayZSettings" or "updatePlayerPositionSettings" or "updateBattlePassSettings")
+                await webView.CoreWebView2.ExecuteScriptAsync("clearEditorError()");
         }
         catch (Exception ex)
         {
@@ -502,7 +512,7 @@ internal sealed class EditorForm : Form
         };
     }
 
-    private async Task UpdateSessionMapPositionAsync()
+    private async Task UpdateSessionMapPositionAsync(bool center = false)
     {
         if (IsDisposed || !sessionMapLoaded || requestedSessionMap is null || requestedSessionMap != sessionMapAddress ||
             sessionMapView?.CoreWebView2 is not { } core || core.Source != sessionMapAddress) return;
@@ -514,12 +524,13 @@ internal sealed class EditorForm : Form
              SessionMapAddress(position.MapId) != sessionMapAddress ||
              DateTimeOffset.UtcNow - position.MeasuredAt >= TimeSpan.FromSeconds(Math.Max(20, position.IntervalSeconds * 3 + 10))))
             position = null;
-        if (ReferenceEquals(displayedSessionPosition, position)) return;
+        if (center && position is null) throw new InvalidOperationException("Нет актуальной позиции на этой карте.");
+        if (!center && ReferenceEquals(displayedSessionPosition, position)) return;
 
         var payload = position is null ? null : new
         {
             position.MapId, position.X, position.Y, position.Z, position.Template,
-            position.MarkerSize, position.CenterOnPlayer, position.KeepZoom, position.CenteringZoom, position.IntervalSeconds, position.MeasuredAt, position.Server
+            position.MarkerSize, CenterOnPlayer = center || position.CenterOnPlayer, position.KeepZoom, position.CenteringZoom, position.IntervalSeconds, position.MeasuredAt, position.Server
         };
         var json = JsonSerializer.Serialize(payload, JsonOptions);
         displayedSessionPosition = position;
@@ -663,7 +674,9 @@ internal sealed class EditorForm : Form
                 WheelPreviewRequested?.Invoke();
                 break;
             case "openRuntimeLog":
-                OpenFileLocation(AppRuntimeLog.FilePath);
+                if (File.Exists(AppRuntimeLog.FilePath))
+                    Process.Start(new ProcessStartInfo(AppRuntimeLog.FilePath) { UseShellExecute = true });
+                else OpenFileLocation(AppRuntimeLog.FilePath);
                 break;
             case "scanBattlePass":
             case "editBattlePassTasks":
@@ -671,7 +684,6 @@ internal sealed class EditorForm : Form
             case "showBattlePassDebug":
             case "previewBattlePassZones":
             case "calibrateBattlePassZones":
-            case "resetBattlePassOverlayBounds":
                 if (name is not null) BattlePassCommandRequested?.Invoke(name);
                 break;
             case "captureTreasure":
@@ -727,6 +739,7 @@ internal sealed class EditorForm : Form
         if (string.Equals(Path.GetFileName(dialog.FileName), "PrivateMarkers.json", StringComparison.OrdinalIgnoreCase))
             throw new DayZCompanionException("Выберите другое имя для файла экспорта.");
         File.WriteAllText(dialog.FileName, json);
+        _ = webView.CoreWebView2.ExecuteScriptAsync("notice('Метки сохранены в JSON')");
     }
 
     private void ImportSessionMarkers()
@@ -741,6 +754,7 @@ internal sealed class EditorForm : Form
         if (MessageBox.Show(this, $"Загрузить метки из файла?\n\nСерверы: {targets}\nМеток: {requests.Sum(request => request.Markers.Count)}\n\nСуществующие метки с тем же UID будут обновлены.",
             "Загрузить метки в игру", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
         new DayZMarkersService(dayZSettings).ImportBatch(requests, EnsureSessionMarkerImportAllowed);
+        _ = webView.CoreWebView2.ExecuteScriptAsync("notice('Метки загружены в игру')");
     }
 
     private async Task ApplyPlayerPositionSettingsFromWebAsync(JsonElement settingsElement, bool selectionChanged)
@@ -762,6 +776,10 @@ internal sealed class EditorForm : Form
             var display = Screen.FromRectangle(frame.ClientBounds).WorkingArea;
             var region = ScreenRegionSelector.SelectImageRegion(frame.Image, display);
             if (!region.HasValue) return;
+            using var crop = new Bitmap(region.Value.Width, region.Value.Height);
+            using (var graphics = Graphics.FromImage(crop))
+                graphics.DrawImage(frame.Image, new Rectangle(Point.Empty, crop.Size), region.Value, GraphicsUnit.Pixel);
+            selectedGps = AsPng(crop);
             dayZSettings.PlayerPositionTracking.SetScreenRectangle(region.Value, new Rectangle(Point.Empty, frame.Image.Size));
             dayZSettings.PlayerPositionTracking.RegionRelativeToWindow = true;
             DayZSettingsChanged?.Invoke(dayZSettings);
@@ -775,6 +793,7 @@ internal sealed class EditorForm : Form
         var session = playerPositionMapBridge.GetSession();
         var map = session?.Maps.SingleOrDefault(item => item.Id == settings.MapId);
         var result = await playerPositionCaptureService.TestAsync(settings, map);
+        selectedGps = null;
         settings.LastError = result.Position is null ? result.Message : "Тест: " + result.Message;
         if (result.Position is not null) { settings.LastX = result.Position.X; settings.LastY = result.Position.Y; settings.LastZ = result.Position.Z; }
         DayZSettingsChanged?.Invoke(dayZSettings);
@@ -867,8 +886,21 @@ internal sealed class EditorForm : Form
                 finally { treasureProfileCreating = false; }
                 return;
             case "delete":
-                if (capture is not null) captures.Remove(capture);
-                break;
+            case "clear":
+            case "clearErrors":
+            case "clearSelected":
+            case "clearSent":
+                var ids = root.TryGetProperty("ids", out var selected) ? selected.Deserialize<string[]>() ?? [] : Array.Empty<string>();
+                RemoveCaptures(captures, captures.Where(c => GetString(root, "action") switch
+                {
+                    "delete" => c.Id == id,
+                    "clear" => true,
+                    "clearErrors" => c.Status == TreasureRecognitionStatus.Ambiguous,
+                    "clearSelected" => ids.Contains(c.Id),
+                    "clearSent" => c.SentAt.HasValue,
+                    _ => false
+                }).ToList(), true);
+                return;
             case "retry":
                 if (capture is not null)
                 {
@@ -876,15 +908,6 @@ internal sealed class EditorForm : Form
                     treasureStore.Save(captures);
                     treasureCaptureService.ResumeQueue();
                     return;
-                }
-                break;
-            case "clear":
-                captures.Clear();
-                break;
-            case "clearErrors":
-                foreach (var item in captures.Where(item => item.Status == TreasureRecognitionStatus.Ambiguous).ToList())
-                {
-                    captures.Remove(item);
                 }
                 break;
             case "edit":
@@ -956,6 +979,7 @@ internal sealed class EditorForm : Form
     private object[] PrepareTreasureCapturesForView()
     {
         var captures = treasureStore.Load();
+        CleanExpired(captures);
         var outcomes = treasureMapBridge.GetDeliveryOutcomes();
         var changed = false;
         foreach (var capture in captures.Where(item => outcomes.ContainsKey(item.Id)))
@@ -1113,8 +1137,12 @@ internal sealed class EditorForm : Form
         var payload = new
         {
             config,
+            version = Application.ProductVersion.Split('+')[0],
+            measured = playerPositionMapBridge.GetLatestPosition()?.MeasuredAt,
+            defaults = CrosshairProfile.Default(),
+            interfaceData = InterfaceData(),
             openTab,
-            update = updateInfo,
+            update = updateInfo, lastCheck,
             updateProgress = updateService.Progress,
             dayZ = new { settings = dayZSettings, status = dayZStatus },
             performance = performanceSnapshot,
@@ -1129,20 +1157,21 @@ internal sealed class EditorForm : Form
                     battlePassSnapshot.UpdatedAt,
                     Tasks = battlePassSnapshot.Tasks.Where(battlePassSettings.ContainsTask)
                         .OrderBy(task => task.Page.Section).ThenBy(task => task.Page.Number).ThenBy(task => task.Slot)
-                        .Select(task => new { task.Title, task.Completed, task.ProgressText, task.PageName })
+                        .Select(task => new { task.Title, task.Completed, task.ProgressText, task.PageName, task.Page.Section, task.Page.Number, task.Slot })
                 },
                 manualTasks = battlePassStore.LoadManualTasks()
             },
-            account = new { user = account?.User, busy = accountActionName, emailCodeRequested = emailChallenge is not null, feedback = accountFeedback ?? account?.ConnectionError, connectionError = account?.ConnectionError },
+            account = new { lastSync = account?.LastSync, user = account?.User, busy = accountActionName, emailCodeRequested = emailChallenge is not null, feedback = accountFeedback ?? account?.ConnectionError, connectionError = account?.ConnectionError },
             treasures = new { captures = PrepareTreasureCapturesForView(), destination = account is null ? treasureMapBridge.GetSession() : account.Session is { } signedIn ? account.GetDestinations(signedIn.User.Id, includeOfflineMaps: true) : null, selecting = treasureCaptureInProgress, processing = treasureCaptureService.Processing, sending = treasureSending, creatingProfile = treasureProfileCreating, queued = treasureCaptureService.Queued, feedback = account is null ? treasureMapBridge.GetDeliveryFeedback() ?? treasureFeedback : treasureFeedback },
             playerPosition = new { settings = dayZSettings.PlayerPositionTracking, destination = playerPositionMapBridge.GetSession(), feedback = playerPositionMapBridge.GetFeedback(), diagnostics = playerPositionCaptureService.GetDiagnostics() },
             hotkeyErrors = config.HotkeyRegistrationErrors,
+            gameArea = GameWindowActivity.GetVisibleDayZWindow()?.ClientBounds,
             wheelDefaults = RadialSettings.Defaults(),
             monitors = MonitorInfo.GetAll().Select(monitor => new
             {
                 monitor.DeviceName,
                 monitor.DisplayName,
-                monitor.Primary
+                monitor.Bounds, Scale = ScreenScale(monitor.Bounds), monitor.Primary
             }),
             preview = RenderPreviewDataUri(profile)
         };
@@ -1154,6 +1183,7 @@ internal sealed class EditorForm : Form
     private async Task RefreshUpdateInfoAsync(bool forceRefresh)
     {
         updateInfo = await updateService.GetLatestAsync(forceRefresh);
+        lastCheck = DateTimeOffset.Now;
         await SendStateAsync();
     }
 
@@ -1178,7 +1208,7 @@ internal sealed class EditorForm : Form
         using var bitmap = new Bitmap(previewSize.Width, previewSize.Height, PixelFormat.Format32bppPArgb);
         using (var graphics = Graphics.FromImage(bitmap))
         {
-            graphics.Clear(Color.FromArgb(14, 14, 16));
+            graphics.Clear(Color.Transparent);
             using var gridPen = new Pen(Color.FromArgb(50, 72, 72, 78), 1);
             for (var x = 0; x < bitmap.Width; x += 32)
             {
@@ -1263,7 +1293,13 @@ internal sealed class EditorForm : Form
     {
         var spritePath = Path.Combine(AppContext.BaseDirectory, "assets", "marker-icons.svg");
         var sprite = File.Exists(spritePath) ? File.ReadAllText(spritePath) : "";
-        return EditorHtml.Replace("/*marker-types*/[]", JsonSerializer.Serialize(MapMarkerType.All, new JsonSerializerOptions(JsonSerializerDefaults.Web)), StringComparison.Ordinal)
+        static string Read(string name)
+        {
+            using var reader = new StreamReader(typeof(EditorForm).Assembly.GetManifestResourceStream(name)!);
+            return reader.ReadToEnd();
+        }
+        return EditorHtml.Replace("/*editor-styles*/", Read("Editor.css")).Replace("/*editor-script*/", Read("Editor.js")).Replace("/*marker-types*/[]", JsonSerializer.Serialize(MapMarkerType.All, new JsonSerializerOptions(JsonSerializerDefaults.Web)), StringComparison.Ordinal)
+            .Replace("/*wheel-icons*/{}", JsonSerializer.Serialize(RadialSettings.Defaults().ToDictionary(label => label, label => WheelMarkerDelivery.MarkerFor(label).Id)), StringComparison.Ordinal)
             .Replace("<!-- marker-icons -->", sprite, StringComparison.Ordinal);
     }
 
@@ -2058,6 +2094,7 @@ input[type="color"] {
   .session-map { min-height: 330px; }
   .session-markers { min-height: 170px; max-height: 330px; }
 }
+/*editor-styles*/
 </style>
 </head>
 <body>
@@ -2115,6 +2152,7 @@ let playerPositionSettingsTimer = null;
 let treasureTypeMenuUp = false;
 let treasureMapMenuUp = false;
 let treasureProfileMenuUp = false;
+const wheelIcons = /*wheel-icons*/{};
 const treasureMarkerTypes = /*marker-types*/[];
 const treasureMarkerIcon = (type, color) => `<svg class="treasure-type-icon" style="color:${color}" viewBox="0 0 24 24" aria-hidden="true"><use href="#${type}"></use></svg>`;
 const playerPositionShapes = [
@@ -2169,7 +2207,13 @@ let treasureCaptureExpanded = true;
 let dayZStatusPending = false;
 let dayZActionFeedback = "";
 
+function bindingFor(config,key){return key==="Wheel"?config.Wheel.Binding:config.Hotkeys[key]}
+function setBinding(config,key,value){
+  if(key==="Wheel")config.Wheel.Binding=value;
+  else config.Hotkeys[key]=value;
+}
 const defaultHotkeys = {
+  Wheel: { Enabled:true, Key:"F4", Control:false, Alt:false, Shift:false, Win:false },
   ToggleOverlay: { Enabled: true, Key: "X", Control: true, Alt: true, Shift: false, Win: false },
   PreviousProfile: { Enabled: true, Key: "Left", Control: true, Alt: true, Shift: false, Win: false },
   NextProfile: { Enabled: true, Key: "Right", Control: true, Alt: true, Shift: false, Win: false },
@@ -2179,7 +2223,6 @@ const defaultHotkeys = {
   SizeDown: { Enabled: true, Key: "PageDown", Control: true, Alt: true, Shift: false, Win: false },
   ToggleBattlePassOverlay: { Enabled: true, Key: "F8", Control: true, Alt: true, Shift: false, Win: false },
   ScanBattlePass: { Enabled: false, Key: "None", Control: true, Alt: true, Shift: false, Win: false },
-  EditBattlePassOverlay: { Enabled: true, Key: "F10", Control: true, Alt: true, Shift: false, Win: false },
   ToggleBattlePassDescriptions: { Enabled: true, Key: "F12", Control: true, Alt: true, Shift: false, Win: false },
   CaptureTreasure: { Enabled: true, Key: "F7", Control: true, Alt: true, Shift: false, Win: false }
 };
@@ -2212,8 +2255,7 @@ const navigation = [
   ] },
   { icon: "treasures", tab: ["treasures", "Клады"] },
   { id: "crosshair", icon: "crosshair", label: "Прицел", tabs: [
-    ["crosshair", "Оформление прицела"],
-    ["image", "Изображение"],
+    ["crosshair", "Оформление"],
     ["profiles", "Профили"]
   ] },
   { icon: "tasks", tab: ["tasks", "Задания"] },
@@ -2221,18 +2263,12 @@ const navigation = [
   { icon: "account", tab: ["account", "Аккаунт"] },
   { id: "application", icon: "application", label: "Настройки", tabs: [
     ["general", "Общие"],
-    ["position-settings", "Позиция"],
-    ["marker-settings", "Метки"],
-    ["treasure-settings", "Клады"],
-    ["monitor", "Прицел"],
-    ["task-settings", "Задания"],
-    ["performance-settings", "Мониторинг"],
     ["hotkeys", "Горячие клавиши"],
-    ["updates", "Обновление"]
+    ["updates", "Обновление"], ["diagnostics", "Диагностика"]
   ] }
 ];
 let expandedNavGroups = new Set();
-const expandedSettings = new Set(["keys-crosshair"]);
+const expandedSettings = new Set(["keys-crosshair","tasks-overlay","position-display"]);
 let queryPortDraft = null;
 
 function settingsDetails(key, title, content) {
@@ -2296,6 +2332,7 @@ function clone(value) {
 function update(mutator, options = {}) {
   const next = clone(state.config);
   mutator(next);
+  recordEdit(state.config,next);
   state.config = next;
   if (options.render !== false) {
     render();
@@ -2473,7 +2510,7 @@ function renderMarkdown(markdown) {
 
 function render() {
   if (!state) return;
-  const showPreview = ["crosshair", "image", "profiles"].includes(activeTab);
+  const showPreview = ["crosshair", "profiles"].includes(activeTab);
   document.getElementById("layout").classList.toggle("with-crosshair-preview", showPreview);
   renderSidebar();
   renderEditor();
@@ -2503,19 +2540,21 @@ function renderDataChanged(previous, next) {
     return { ...settings, PlayerPositionTracking: tracking };
   };
   const markerFileStatus = status => {
-    if (!status || !["dayz", "marker-settings"].includes(activeTab)) return undefined;
+    if (!status || !["dayz", "marker-settings","diagnostics"].includes(activeTab)) return undefined;
     const { SessionMarkers, MarkerServer, ...fileStatus } = status;
     return fileStatus;
   };
   const stable = value => ({
     config: value.config,
     openTab: value.openTab,
-    update: value.update,
+    update: value.update, lastCheck: value.lastCheck,
     updateProgress: value.updateProgress,
+    diagnosticImage: activeTab === "position-settings" ? value.interfaceData?.gps : null,
+    captureBytes: activeTab === "treasure-settings" ? value.interfaceData?.bytes : null,
     dayZSettings: settingsWithoutPositionTelemetry(value.dayZ?.settings),
     markerFileStatus: markerFileStatus(value.dayZ?.status),
     battlePass: value.battlePass,
-    account: value.account,
+    account: value.account ? {...value.account,lastSync:undefined} : null,
     treasures: value.treasures,
     positionDestination: { maps: value.playerPosition?.destination?.Maps, profiles: value.playerPosition?.destination?.Profiles },
     hotkeyErrors: value.hotkeyErrors,
@@ -2528,24 +2567,31 @@ function renderDataChanged(previous, next) {
 function keepEditedState(previous, next) {
   return {
     ...previous,
+    measured: next.measured,
     preview: next.preview,
     markerImportBlockReason: next.markerImportBlockReason,
     dayZ: next.dayZ ? { ...previous.dayZ, status: next.dayZ.status } : previous.dayZ
   };
 }
 
+function primaryTab(tab) {
+  return sectionLinks.find(([,settings]) => settings === tab)?.[0] || tab;
+}
+
 function renderSidebar() {
+  const primary = primaryTab(activeTab);
   document.getElementById("nav").innerHTML = navigation.map(item => {
     if (item.tab) {
       const [id, label] = item.tab;
-      const current = id === activeTab;
+      const current = id === primary;
       return `<button class="nav-main ${current ? "active" : ""}" ${current ? 'aria-current="page"' : ""} data-tab="${id}">${icon(item.icon)}${label}</button>`;
     }
     const open = expandedNavGroups.has(item.id);
-    const current = item.tabs.some(([id]) => id === activeTab);
-    const children = item.tabs.map(([id, label]) => `<button ${id === activeTab ? 'class="active" aria-current="page"' : ""} data-tab="${id}">${label}</button>`).join("");
+    const current = item.tabs.some(([id]) => id === primary);
+    const children = item.tabs.map(([id, label]) => `<button ${id === primary ? 'class="active" aria-current="page"' : ""} data-tab="${id}">${label}</button>`).join("");
     return `<div class="nav-group"><button class="nav-group-toggle ${current ? "current" : ""}" aria-expanded="${open}" data-nav-group="${item.id}">${icon(item.icon)}${item.label}<span aria-hidden="true">${open ? "▾" : "▸"}</span></button>${open ? `<div class="nav-children">${children}</div>` : ""}</div>`;
   }).join("");
+  styleSidebar();
   document.querySelector("#nav [aria-current]")?.scrollIntoView({block:"nearest"});
 }
 
@@ -2557,14 +2603,18 @@ function expandNavForTab(tab) {
 
 function selectEditorTab(tab) {
   hotkeyCapture = null;
+  if (tab === "image") {
+    expandedSettings.add("crosshair-image");
+    tab = "crosshair";
+  }
   if (tab === "taskhotkeys") {
     expandedSettings.add("keys-tasks");
     tab = "hotkeys";
   }
   if (tab === "hotkeys" && activeTab !== "hotkeys") previousKeyPage = activeTab;
-  if (["crosshair", "image", "profiles"].includes(activeTab)) previousCrosshairPage = activeTab;
+  if (["crosshair", "profiles"].includes(activeTab)) previousCrosshairPage = activeTab;
   activeTab = tab;
-  expandNavForTab(activeTab);
+  expandNavForTab(primaryTab(activeTab));
 }
 
 function renderEditor() {
@@ -2574,7 +2624,6 @@ function renderEditor() {
     general: renderGeneral,
     wheel: renderWheel,
     crosshair: renderCrosshair,
-    image: renderImage,
     hotkeys: renderHotkeys,
     "position-settings": () => renderPlayerPosition(true),
     "marker-settings": () => renderDayZ(true),
@@ -2589,6 +2638,7 @@ function renderEditor() {
     account: renderAccount,
     tasks: renderBattlePass,
     profiles: renderProfiles,
+    diagnostics: diagnosticsPage,
     updates: renderUpdates
   };
   const editor = document.getElementById("editor");
@@ -2599,9 +2649,11 @@ function renderEditor() {
   const sectionClass = compact ? "compact-settings" : "session";
   editor.innerHTML = `<div class="section active ${sectionClass}">${(sections[activeTab] || renderOverview)()}</div>`;
   addSectionLinks(editor);
+  enhancePage(editor);
   if (compact) editor.scrollTop = scrollTop;
   syncPresetButtons();
   bindEditorEvents();
+  refreshLive();
 }
 
 function syncPresetButtons() {
@@ -2616,11 +2668,14 @@ function renderCrosshair() {
   const presets = [["classic", "Классика"], ["dot", "Точка"], ["compact", "Компакт"], ["thin", "Тонкий"],
     ["bold", "Жирный"], ["diamond", "Ромб"], ["crossdot", "Крест-точка"], ["t", "Т-форма"], ["x", "X"]];
   return `<h2>Оформление прицела</h2>
+    <div class="field overlay-controls">
+      <label class="compact-row">Показывать оверлей ${keyHint("ToggleOverlay")} <input type="checkbox" data-crosshair-overlay ${state.config.OverlayVisible ? "checked" : ""}></label>
+      <label class="compact-row">Показывать только в DayZ <input type="checkbox" data-general-check="ShowOnlyInGame" ${state.config.ShowOnlyInGame ? "checked" : ""}></label>
+    </div>
     <div class="field"><h3>Пресеты</h3><div class="actions">
       ${presets.map(([id, label]) => `<button class="action" data-preset="${id}">${label}</button>`).join("")}
     </div></div>
-    ${check("Отображение прицела", "ProceduralEnabled")}
-    <div class="limit">Скрыть или показать оверлей ${keyHint("ToggleOverlay")}</div>
+    ${check("Линии и точка прицела", "ProceduralEnabled")}
     ${color("Общий цвет прицела", "Color", true)}
     ${settingsDetails("crosshair-lines", "Перекрестие", `
       ${check("Перекрестие", "CrosshairEnabled")}
@@ -2642,11 +2697,13 @@ function renderCrosshair() {
       ${check("Обводка", "OutlineEnabled")}
       ${slider("Толщина обводки", "OutlineThickness", 1, 10)}
       ${slider("Прозрачность обводки", "OutlineColor.A", 0, 255)}
-      ${color("Цвет обводки", "OutlineColor")}`)}`;
+      ${color("Цвет обводки", "OutlineColor")}`)}
+    ${settingsDetails("crosshair-image","Изображение",renderImage())}`;
 }
 
 function renderWheel() {
   const wheel = state.config.Wheel;
+  const shortcut=escapeHtml(displayHotkey(wheel.Binding));
   const modes = [
     ["mouse", "Движение мыши", "Сдвиньте мышь в сторону сектора. Камера в игре может повернуться."],
     ["scroll", "Колёсико мыши", "Прокручивайте колесо для перехода между секторами. Игра тоже может реагировать на прокрутку."],
@@ -2655,7 +2712,6 @@ function renderWheel() {
   ];
   const options = (values, current) => values.map(([value, name]) =>
     `<option value="${escapeHtml(String(value))}" ${value === current ? "selected" : ""}>${escapeHtml(name)}</option>`).join("");
-  const markers = [...new Set([...state.wheelDefaults, ...treasureMarkerTypes.map(item => item.name)])];
   const destination = state.treasures?.destination;
   const targets = (destination?.Maps || []).map(map => {
     const key = destination.SessionId + ":" + map.Id;
@@ -2663,7 +2719,6 @@ function renderWheel() {
     const choices = [["", profiles.length ? "Выберите профиль" : "Нет доступных профилей"], ...profiles.map(p => [p.Id, p.Name])];
     return settingRow(escapeHtml(map.Name), `<select data-wheel-profile="${escapeHtml(key)}" ${profiles.length ? "" : "disabled"}>${options(choices, wheel.Profiles[key] || "")}</select>`);
   }).join("");
-  const directions = ["↑","↗","→","↘","↓","↙","←","↖"];
   return `<h2>Колесо меток</h2>
     <p class="limit">При отпускании клавиши метка отправится на DayZ-Map.ru по последним координатам персонажа. Нужна позиция GPS не старше 5 секунд.</p>
     ${settingRow("Включить в DayZ", `<input type="checkbox" data-wheel-enabled ${wheel.Enabled ? "checked" : ""}>`)}
@@ -2671,24 +2726,20 @@ function renderWheel() {
     ${!destination ? '<div class="actions"><button class="action" data-tab="account">Войти в аккаунт</button></div>' :
       targets || '<p class="limit">Нет доступных карт. Проверьте подключение к аккаунту.</p>'}
     <p class="limit">Карта определяется по серверу. Без выбранного профиля отправки нет. Метку увидят участники профиля, даже если ваша позиция видна только вам.</p>
-    <div class="actions"><button class="action" data-tab="player-position">Настроить GPS</button><button class="action" data-tab="treasures">Создать профиль в «Кладах»</button></div>
+    <div class="actions"><button class="action" data-tab="player-position">Настроить GPS</button></div>
     <h3>Управление</h3>
-    <button class="action" data-tab="hotkeys" data-keys="wheel">Клавиша выбора · F${wheel.Key}</button>
+    <button class="action" data-tab="hotkeys" data-keys="wheel">Клавиша выбора · ${shortcut}</button>
     ${settingRow("Управление", `<select data-wheel-mode>${options(modes, wheel.Mode)}</select>`)}
-    <p class="limit">${modes.find(([id]) => id === wheel.Mode)[2]} Отпустите F${wheel.Key} для подтверждения. Esc отменяет выбор. Назначьте свободную в игре клавишу.</p>
-    <div class="actions"><button class="action primary" data-command="previewWheel">Проверить в Companion</button></div>
-    <p class="limit">Предпросмотр в Companion не отправляет метки. Выберите сектор и нажмите F${wheel.Key}.</p>
-    <h3>Секторы по часовой стрелке</h3>
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px 18px">
-    ${wheel.Labels.map((name,i) => settingRow(`${i+1}  ${directions[i]}`,
-      `<select data-wheel-slot="${i}" aria-label="Сектор ${i+1}">${options(markers.map(m => [m,m]), name)}</select>`)).join("")}
-    </div>
-    <div class="actions"><button class="action" data-wheel-reset>Вернуть метки по умолчанию</button></div>`;
+    <p class="limit">${modes.find(([id]) => id === wheel.Mode)[2]} Отпустите ${shortcut} для подтверждения. Esc отменяет выбор. Назначьте свободную в игре клавишу.</p>
+    <div class="actions"><button class="action primary" data-command="previewWheel" ${wheel.Binding.Enabled?"":"disabled"}>Проверить в Companion</button></div>
+    <p class="limit">Предпросмотр в Companion не отправляет метки. Выберите сектор и нажмите ${shortcut}.</p>`;
 }
 
 function renderGeneral() {
 
   return `<h2>Общие</h2>
+    <div class="field"><h3>Интерфейс в игре</h3><span class="limit">Расположение и размеры прицела, колеса меток, заданий и мониторинга.</span>
+    <div class="actions"><button class="action primary" data-ui="liveLayout">Настроить поверх игры</button><button class="action" data-ui="layout">Предпросмотр</button></div></div>
     ${settingRow("Запускать вместе с Windows", `<input type="checkbox" ${state.config.StartWithWindows ? "checked" : ""} data-general-check="StartWithWindows">`)}
     ${settingRow("Запускать свёрнутым в трей", `<input type="checkbox" ${state.config.StartMinimizedToTray ? "checked" : ""} data-general-check="StartMinimizedToTray">`)}
     <div class="actions"><button class="action danger" data-command="exitApplication">Выйти из приложения</button></div>`;
@@ -2696,8 +2747,7 @@ function renderGeneral() {
 
 function renderImage() {
   const layer = profile().ImageLayer;
-  return `<h2>Изображение</h2>
-    <div class="field">
+  return `<div class="field">
       <div class="compact-row compact-control"><h3>Файл изображения</h3><span class="compact-value">${escapeHtml(layer.Path || "Не выбран")}</span></div>
       <div class="actions"><button class="action primary" data-command="importImage">Импортировать</button>
         <button class="action" data-image="clear" ${layer.Path ? "" : "disabled"}>Очистить</button></div>
@@ -2724,16 +2774,17 @@ function renderPerformance() {
     <div class="field">
       <label class="compact-row">Измерять пинг и FPS DayZ <input type="checkbox" data-performance-check="Enabled" ${settings.Enabled ? "checked" : ""}></label>
       <label class="compact-row">Показывать оверлей <input type="checkbox" data-performance-check="ShowOverlay" ${settings.ShowOverlay ? "checked" : ""}></label>
+      <label class="compact-row">Показывать только в DayZ <input type="checkbox" data-performance-check="ShowOnlyInGame" ${settings.ShowOnlyInGame ? "checked" : ""}></label>
       ${settings.Enabled ? '<span class="limit" data-performance-value="HelperStatus" data-performance-note></span>' : ""}
     </div>
     <div class="compact-metrics">
       ${metric("Текущий FPS", "Fps", "FpsStatus")}
       ${metric("Пинг сервера", "Ping", "PingStatus")}
-      ${settings.ShowFrameTime ? metric("Время кадра", "FrameTime") : ""}
-      ${settings.ShowOnePercentLow ? metric("1% low", "OnePercentLow") : ""}
-      ${settings.ShowJitter ? metric("Колебания пинга", "Jitter") : ""}
+      ${metric("Время кадра", "FrameTime")}
+      ${metric("1% low", "OnePercentLow")}
+      ${metric("Колебания пинга", "Jitter")}
     </div>
-    ${settings.ShowFrameGraph ? `<div class="field"><h3>Время кадра за последнюю минуту</h3><canvas data-performance-graph style="width:100%;height:110px"></canvas></div>` : ""}
+    <div class="field"><h3>Время кадра за последнюю минуту</h3><canvas data-performance-graph style="width:100%;height:110px"></canvas></div>
     <div class="field"><h3>Подключение</h3>
         <div class="compact-row"><span>Текущий сервер</span><span class="compact-value" data-performance-value="Server">—</span></div>
         <div class="compact-row"><span>Сетевой адаптер</span><span class="compact-value" data-performance-value="Adapter">—</span></div>
@@ -2746,7 +2797,7 @@ function renderPerformanceSettings() {
   const port = settings.QueryPort || 0;
   const manualPort = port > 0 || queryPortDraft !== null;
   return `<h2>Настройки мониторинга</h2>
-    ${settingsDetails("performance-overlay", "Оверлей FPS и пинга", renderPerformanceOverlay(settings))}
+    ${renderPerformanceOverlay(settings)}
     ${settingsDetails("performance-connection", "Сервер и опрос", `
       <div class="field">
         <label class="compact-row">Порт опроса <select data-performance-port-mode>
@@ -2758,7 +2809,8 @@ function renderPerformanceSettings() {
           <button class="action" type="submit">Применить</button>
         </form>
         <span class="limit">Пинг измеряется по UDP-ответам A2S и может отличаться от значения в игре.</span>
-      </div>`)}`;
+      </div>`)}
+    <div class="actions"><button class="action" data-performance-reset>Сбросить оформление и показатели</button></div>`;
 }
 
 function renderPerformanceOverlay(s) {
@@ -2770,10 +2822,7 @@ function renderPerformanceOverlay(s) {
   };
   const color = (label, key) => `<label class="field compact-row">${label}<input type="color" data-performance-color="${key}" value="${s[key]}"></label>`;
   const monitors = (state.monitors || []).map(m => `<option value="${escapeHtml(m.DeviceName)}" ${m.DeviceName === s.MonitorDeviceName ? "selected" : ""}>${escapeHtml(m.DisplayName)}</option>`).join("");
-  return `<div class="field">
-      ${check("Показывать только в DayZ", "ShowOnlyInGame")}
-    </div>
-    ${settingsDetails("overlay-metrics", "Показатели", `<div class="field">
+  return `${settingsDetails("overlay-metrics", "Показатели", `<div class="field">
       ${check("Показывать FPS", "ShowFps")}
       ${check("Показывать пинг", "ShowPing")}
       ${check("Время кадра", "ShowFrameTime")}
@@ -2781,18 +2830,8 @@ function renderPerformanceOverlay(s) {
       ${check("График просадок", "ShowFrameGraph")}
       ${check("Колебания пинга", "ShowJitter")}
     </div>`)}
-    ${settingsDetails("overlay-placement", "Расположение и размер", `
-      <div class="field">
-        ${check("Разрешить перемещение и изменение размера", "EditingEnabled")}
-        ${s.EditingEnabled ? '<div class="limit">Перетащите оверлей или потяните за край. Выключите этот режим, чтобы клики снова проходили в игру.</div>' : ""}
-        <label class="compact-row">Монитор <select data-performance-select="MonitorDeviceName"><option value="" ${!s.MonitorDeviceName ? "selected" : ""}>Основной монитор</option>${monitors}</select></label>
-      </div>
-      <div class="performance-grid">
-        ${number("Ширина, px", "Width", 120, 1200)}${number("Высота, px", "Height", 32, 500)}
-        ${number("Отступ слева, px", "Left", 0, 100000)}${number("Отступ сверху, px", "Top", 0, 100000)}
-      </div>
-      <div class="actions"><button class="action" data-command="fitPerformanceOverlay">Подогнать размер по содержимому</button></div>`)}
     ${settingsDetails("overlay-style", "Оформление", `
+      <label class="compact-row">Монитор <select data-performance-select="MonitorDeviceName"><option value="" ${!s.MonitorDeviceName ? "selected" : ""}>Основной монитор</option>${monitors}</select></label>
       <div class="performance-grid">${color("Цвет текста", "TextColor")}${color("Цвет фона", "BackgroundColor")}</div>
       <div class="performance-grid">${opacity("Непрозрачность текста", "TextOpacity")}${opacity("Непрозрачность фона", "BackgroundOpacity")}</div>
       <div class="field compact-row"><span>Шрифт · ${escapeHtml(s.FontFamily || "Segoe UI")}</span><button class="action" data-command="selectPerformanceFont">Выбрать шрифт…</button></div>
@@ -2803,15 +2842,17 @@ function renderPerformanceOverlay(s) {
       <div class="field">
         <label class="compact-row">Расположение показателей <select data-performance-select="VerticalLayout"><option value="false" ${!s.VerticalLayout ? "selected" : ""}>В одну строку</option><option value="true" ${s.VerticalLayout ? "selected" : ""}>Друг под другом</option></select></label>
         <label class="compact-row">Выравнивание текста <select data-performance-select="Alignment">${[["Left", "Слева"], ["Center", "По центру"], ["Right", "Справа"]].map(([value, label]) => `<option value="${value}" ${s.Alignment === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
-      </div>`)}
-    ${settingsDetails("overlay-thresholds", "Цвет по порогам", `
-      <div class="field">${check("Подсвечивать FPS, 1% low и пинг по порогам", "ColorByThresholds")}</div>
+      </div>
+      <div class="actions"><button class="action" data-command="fitPerformanceOverlay">Подогнать размер по содержимому</button></div>
+      ${check("Цвет FPS, 1% low и пинга по порогам", "ColorByThresholds")}
+      <div class="compact-stack" data-threshold-controls ${s.ColorByThresholds?"":"hidden"}>
       <div class="performance-grid">
         ${number("FPS: предупреждение ниже", "FpsWarning", 1, 1000)}${number("FPS: критический ниже", "FpsCritical", 1, 1000)}
         ${number("Пинг: предупреждение от, мс", "PingWarning", 1, 10000)}${number("Пинг: критический от, мс", "PingCritical", 1, 10000)}
       </div>
-      <div class="performance-grid">${color("Норма", "GoodColor")}${color("Предупреждение", "WarningColor")}${color("Критическое значение", "CriticalColor")}</div>`)}
-    <div class="actions"><button class="action" data-performance-reset>Сбросить настройки оверлея</button></div>`;
+      <div class="performance-grid">${color("Норма", "GoodColor")}${color("Предупреждение", "WarningColor")}${color("Критическое значение", "CriticalColor")}</div>
+      </div>`)}
+    `;
 }
 
 function refreshPerformanceStatus() {
@@ -2819,7 +2860,8 @@ function refreshPerformanceStatus() {
   document.querySelectorAll("[data-performance-value]").forEach(element => {
     const key = element.dataset.performanceValue;
     const value = data[key];
-    if (element.hasAttribute("data-performance-note")) element.hidden = !value;
+    if (element.hasAttribute("data-performance-note"))
+      element.hidden = !value || /^Ожидание/i.test(value);
     element.textContent = key === "Fps" || key === "OnePercentLow" ? (Number.isFinite(value) ? Math.round(value).toString() : "—")
       : key === "Ping" ? (Number.isFinite(value) ? `${value < 1 ? "<1" : Math.round(value)} мс` : "—")
       : key === "FrameTime" || key === "Jitter" ? (Number.isFinite(value) ? `${value.toFixed(1)} мс` : "—")
@@ -2830,7 +2872,7 @@ function refreshPerformanceStatus() {
     const width = Math.max(1, Math.floor(canvas.clientWidth)), height = 110, ratio = window.devicePixelRatio || 1;
     canvas.width = Math.round(width * ratio); canvas.height = Math.round(height * ratio);
     const ctx = canvas.getContext("2d"); ctx.scale(ratio, ratio);
-    const values = data.FrameTimeHistory || [], finite = values.filter(Number.isFinite), max = Math.max(33.3, ...finite);
+    const values = (data.FrameTimeHistory || []).slice(historyStart ? -Math.max(1,Math.floor((Date.now()-historyStart)/1000)) : 0), finite = values.filter(Number.isFinite), max = Math.max(33.3, ...finite);
     ctx.strokeStyle = "#444"; ctx.beginPath(); ctx.moveTo(0, 20); ctx.lineTo(width, 20); ctx.moveTo(0, height - 4); ctx.lineTo(width, height - 4); ctx.stroke();
     ctx.fillStyle = "#aaa"; ctx.font = "11px Segoe UI"; ctx.fillText(`${Math.round(max)} мс`, 0, 12);
     ctx.strokeStyle = state.dayZ?.settings?.Performance?.TextColor || "#00e2ed"; ctx.lineWidth = 1.5; ctx.beginPath(); let connected = false;
@@ -2848,14 +2890,14 @@ let sessionMapObserver;
 let lastMapPlacement = "";
 
 function syncSessionMapPlacement() {
-  const map = document.querySelector("[data-session-map]");
+  const map = document.querySelector("dialog[open]") ? null : document.querySelector("[data-session-map]");
   const grid = map?.parentElement;
   const viewport = grid?.getBoundingClientRect();
   const bounds = map?.getBoundingClientRect();
   const left = bounds ? Math.ceil(Math.max(bounds.left, viewport.left) + 1) : 0;
   const top = bounds ? Math.ceil(Math.max(bounds.top, viewport.top) + 1) : 0;
-  const right = bounds ? Math.floor(Math.min(bounds.right, viewport.left + grid.clientWidth) - 1) : 0;
-  const bottom = bounds ? Math.floor(Math.min(bounds.bottom, viewport.top + grid.clientHeight) - 1) : 0;
+  const right = bounds ? Math.floor(Math.min(bounds.right, viewport.left + grid.clientWidth * viewport.width / grid.offsetWidth) - 1) : 0;
+  const bottom = bounds ? Math.floor(Math.min(bounds.bottom, viewport.top + grid.clientHeight * viewport.height / grid.offsetHeight) - 1) : 0;
   const scale = window.devicePixelRatio;
   const placement = { map: map?.dataset.map || "", left: Math.round(left * scale), top: Math.round(top * scale),
     width: Math.round(Math.max(0, right - left) * scale), height: Math.round(Math.max(0, bottom - top) * scale) };
@@ -2868,12 +2910,12 @@ function syncSessionMapPlacement() {
 function renderOverview() {
   return `<h1>Игровая сессия</h1>
     <div class="session-bar">
-      <span>${icon("server")}<b data-session-server>Нет подключения к серверу</b></span>
+      <span>${icon("server")}<b data-session-server>—</b></span>
       <span>${icon("map")}<b data-session-world>—</b></span>
     </div>
     <div class="session-grid">
       <div class="session-map" data-session-map aria-label="Интерактивная карта" role="region">
-        <p data-session-map-status>Загрузка карты…</p>
+        <p data-session-map-status>—</p>
         <button class="action" data-command="openSessionMap">Открыть карту в браузере ↗</button>
       </div>
       <div class="session-side">
@@ -2900,8 +2942,8 @@ function renderOverview() {
 
 function renderSessionMarkerActions(className = "") {
   return `<div class="actions ${className}">
-    <button class="action" data-command="exportSessionMarkers" title="Сохранить метки игры в JSON">Выгрузить из игры</button>
-    <button class="action primary" data-command="importSessionMarkers" title="Загрузить метки из JSON">Загрузить в игру</button>
+    <button class="action" data-command="exportSessionMarkers" title="Сохранить метки игры в JSON">Выгрузить в JSON</button>
+    <button class="action primary" data-command="importSessionMarkers" title="Загрузить метки из JSON">Загрузить из JSON</button>
     <div class="limit session-marker-import-hint" data-session-marker-import-hint hidden></div>
   </div>`;
 }
@@ -2925,17 +2967,16 @@ function refreshOverview() {
     if (element.textContent !== String(value)) element.textContent = value;
     return element;
   };
-  const serverLabel = performance.ServerName || server || "Нет подключения к серверу";
+  const serverLabel = (performance.ServerName || server || "—") + (server && performance.Capacity ? ` · ${performance.Players}/${performance.Capacity}` : "");
   setText("server", serverLabel).title = serverLabel;
-  setText("world", server ? map || performance.MapName || "Карта определяется" : sessionMaps.cherno).title =
-    server ? performance.MapName || "Карта определяется" : "Обзорная карта";
+  setText("world", server ? map || performance.MapName || "—" : "—").title = server ? performance.MapName || "" : "";
   setText("x", position?.X ?? "—");
   setText("z", position?.Z ?? "—");
   setText("visibility", settings.Visibility === "public" ? "Всем на сайте" : settings.Visibility === "profiles" ? "Выбранные профили" : "Только мне");
   const page = map ? mapId : "";
   if (mapBody.dataset.map !== page) {
     mapBody.dataset.map = page;
-    setText("map-status", page ? "Загрузка карты…" : performance.MapName ? "Эта карта недоступна для встраивания." : "Определяем карту сервера…");
+    setText("map-status", "—");
     syncSessionMapPlacement();
   }
 }
@@ -2946,7 +2987,7 @@ function refreshSessionMarkers() {
   const server = state.performance?.Server || "";
   const status = state.dayZ?.status || {};
   const markers = server && server === status.MarkerServer ? status.SessionMarkers || [] : [];
-  const markerMessage = !server ? "Список меток сервера появится после подключения." :
+  const markerMessage = activeTab === "overview" ? "—" : !server ? "Список меток сервера появится после подключения." :
     !status.PrivateMarkersPath ? "Укажите файл меток в настройках." :
     status.MarkerServer !== server ? "Чтение меток…" : "У текущего сервера пока нет меток.";
   const listSignature = JSON.stringify([markers, markerMessage]);
@@ -2959,10 +3000,12 @@ function refreshSessionMarkers() {
   }
   const importButton = document.querySelector('[data-command="importSessionMarkers"]');
   const reason = state.markerImportBlockReason || (!status.FileWritable ? "Выберите доступный для записи файл меток." : "");
+  if (activeTab === "dayz") listMarkers();
   importButton.disabled = Boolean(reason);
   const hint = document.querySelector("[data-session-marker-import-hint]");
-  hint.textContent = reason;
-  hint.hidden = !reason;
+  hint.textContent = activeTab === "overview" ? "" : reason;
+  hint.hidden = !reason || activeTab === "overview";
+  importButton.title = reason || "Загрузить метки из JSON";
 }
 
 function closeSessionMarkerMenu(restoreFocus = false) {
@@ -3004,7 +3047,7 @@ function renderAccount() {
   const status = message ? `<div class="limit" role="status">${escapeHtml(message)}</div>` : "";
   if (account.user) {
     return `<h2>Аккаунт</h2><div class="field">
-      <div class="compact-row"><h3>${escapeHtml(account.user.DisplayName)}</h3><span class="compact-value">Вход выполнен</span></div>
+      <div class="cluster identity"><h3>${escapeHtml(account.user.DisplayName)}</h3><span class="pill">Вход выполнен</span></div>
       ${account.user.Email ? `<div class="limit">${escapeHtml(account.user.Email)}</div>` : ""}
       <div class="actions"><button class="action" data-account-action="refresh" ${disabled}>Обновить профили</button>
       <button class="action" data-account-action="logout" ${disabled}>Выйти</button></div>${status}
@@ -3034,14 +3077,8 @@ function renderPlayerPosition(settingsOnly = false) {
   const selectedProfiles = new Set(s.ProfileIds || []);
   const selectedShape = playerPositionShapes.find(item => item.id === s.IndicatorShape) || playerPositionShapes[0];
   const shapeOptions = playerPositionShapes.map(item => `<option value="${item.id}" ${item.id === selectedShape.id ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("");
-  const status = !s.Enabled ? "Выключено" : s.Paused ? "На паузе" : "Включено";
   if (settingsOnly) return `<h2>Настройки позиции</h2>
-    <div class="field">
-      <div class="compact-row"><h3>Область координат</h3><span class="limit">${s.HasRegion ? "Настроена" : "Не выбрана"}</span></div>
-      <div class="actions"><button class="action primary" data-command="selectPlayerPositionRegion">Настроить область координат</button><button class="action" data-command="showPlayerPositionHint">Подсказка</button></div>
-      <div class="limit" data-player-position-error hidden></div>
-    </div>
-    ${settingsDetails("position-display", "Отображение и обновление", `
+    ${settingsDetails("position-display", "Маркер и отображение карты", `
     <div class="field" data-position-centering-block>
       <label class="compact-row">Центрировать карту на позиции игрока <input type="checkbox" data-position-center ${s.CenterOnPlayer ? "checked" : ""}></label>
       <label class="compact-row">Сохранять текущий зум <input type="checkbox" data-position-keep-zoom ${s.KeepZoom !== false ? "checked" : ""} ${s.CenterOnPlayer ? "" : "disabled"}></label>
@@ -3054,8 +3091,14 @@ function renderPlayerPosition(settingsOnly = false) {
       <label class="compact-row">Фигура индикатора <select data-position-shape>${shapeOptions}</select></label>
       <label class="compact-row">Размер маркера, пикселей <input class="number" data-position-size type="number" min="16" max="48" step="1" value="${s.MarkerSize ?? 32}"></label>
     </div>
-    <div class="field"><label class="compact-row">Интервал подтверждения на месте, секунд <input class="number" data-position-interval type="number" min="0.5" max="300" step="0.5" value="${s.IntervalSeconds || 1}"></label></div>`)}
-    ${settingsDetails("position-diagnostics", "Диагностика", `
+    `)}
+    ${settingsDetails("position-diagnostics", s.HasRegion?"Дополнительно · GPS и диагностика":"Дополнительно · настроить GPS", `
+    <div class="field">
+      <div class="compact-row"><h3>Область координат</h3><span class="limit">${s.HasRegion ? "Настроена" : "Не выбрана"}</span></div>
+      <div class="actions"><button class="action primary" data-command="selectPlayerPositionRegion">Настроить область координат</button><button class="action" data-command="showPlayerPositionHint">Подсказка</button></div>
+      <div class="limit" data-player-position-error hidden></div>
+    </div>
+    <div class="field"><label class="compact-row">Интервал подтверждения на месте, секунд <input class="number" data-position-interval type="number" min="0.5" max="300" step="0.5" value="${s.IntervalSeconds || 1}"></label></div>
       <div class="field">
         <div class="compact-row"><span>Последняя отправка</span><span class="compact-value" data-player-position-sent>—</span></div>
         <div class="compact-row"><span>Ошибок подряд</span><span class="compact-value" data-player-position-errors>0</span></div>
@@ -3064,7 +3107,6 @@ function renderPlayerPosition(settingsOnly = false) {
       </div>`)}`;
   return `<h2>Позиция игрока</h2>
     <div class="field">
-      <div class="compact-row"><h3>Отслеживание</h3><span class="compact-value">${status}</span></div>
       <label class="compact-row">Отслеживать позицию <input type="checkbox" data-position-enabled ${s.Enabled ? "checked" : ""}></label>
       ${s.Enabled || s.Paused ? `<label class="compact-row">Пауза <input type="checkbox" data-position-paused ${s.Paused ? "checked" : ""}></label>` : ""}
       <div class="compact-row"><span>Последняя позиция</span><span class="compact-value" data-player-position-last>—</span></div>
@@ -3083,8 +3125,8 @@ function renderPlayerPosition(settingsOnly = false) {
 }
 
 function renderTreasures(settingsOnly = false) {
-  const items = state.treasures?.captures || [];
-  const readyItems = items.filter(item => Number.isInteger(item.X) && Number.isInteger(item.Z));
+  const items = (state.treasures?.captures || []).filter(item=>settingsOnly||captureMatches(item));
+  const readyItems = (state.treasures?.captures || []).filter(item => Number.isInteger(item.X) && Number.isInteger(item.Z));
   const duplicateKeys = new Set(readyItems.map(item => `${item.X}:${item.Z}`).filter((key, _, all) => all.filter(value => value === key).length > 1));
   const errors = items.filter(item => item.Status === "Ambiguous");
   if (settingsOnly) return `<h2>Настройки кладов</h2>
@@ -3104,6 +3146,7 @@ function renderTreasures(settingsOnly = false) {
     Recognized: "Распознано", Ambiguous: "Ошибка OCR"
   };
   const captures = items.map(item => `<div class="treasure-entry">
+    <input type="checkbox" data-bulk="${escapeHtml(item.Id)}" aria-label="Выбрать снимок" ${bulk.has(item.Id)?"checked":""}>
     <button type="button" class="action treasure-list-item"
       data-treasure-select="${escapeHtml(item.Id)}" ${item === selected ? 'aria-controls="treasure-capture-detail"' : ""}>
       <span>${escapeHtml(new Date(item.CapturedAt).toLocaleString())}</span>
@@ -3151,7 +3194,7 @@ function renderTreasures(settingsOnly = false) {
       <div class="actions"><button class="action primary" data-command="captureTreasure" ${state.treasures?.selecting ? "disabled" : ""}>Выделить область уведомления</button> ${keyHint("CaptureTreasure")}</div>
       ${queue}${feedback}
     </div>
-    <div class="field"><h3>Захваты</h3>
+    <div class="field"><div class="cluster" id="capture-heading"><h3>Захваты</h3></div>
       ${captures ? `<div class="treasure-list">${captures}</div>` : '<div class="limit">Пока нет захватов.</div>'}
     </div>
     ${destinationUi}
@@ -3218,16 +3261,17 @@ let previousKeyPage = "";
 let previousCrosshairPage = "crosshair";
 
 function addSectionLinks(editor) {
-  const page = ["image", "profiles"].includes(activeTab) ? "crosshair" : activeTab;
+  const page = activeTab === "profiles" ? "crosshair" : activeTab;
   const link = sectionLinks.find(([main, settings]) => page === main || page === settings);
   const title = editor.querySelector("h2");
   if (!title || (!link && page !== "hotkeys")) return;
   let actions = "";
   if (link) {
     const [main, settings, label, keys] = link;
-    if (keys) actions += `<button class="action" data-tab="hotkeys" data-keys="${keys}">Горячие клавиши</button>`;
+    if (page === main && layoutPieces[page]) actions += layoutButton(page);
+    if (keys) actions += keyButton(keys);
     actions += page === main
-      ? `<button class="action" data-tab="${settings}">${icon("application")} Настройки</button>`
+      ? `<button class="action icon-tool" data-tab="${settings}" title="Настройки" aria-label="Настройки">${icon("application")}</button>`
       : `<button class="action" data-tab="${main === "crosshair" ? previousCrosshairPage : main}">← ${label}</button>`;
   } else if (previousKeyPage) {
     actions = `<button class="action" data-tab="${previousKeyPage}">← Назад</button>`;
@@ -3270,29 +3314,23 @@ function resetKeys(group) {
     for (const [id, [, keys]] of Object.entries(keyGroups)) {
       if (group !== "all" && group !== id) continue;
       for (const key of Object.keys(keys)) {
-        if (key === "Wheel") config.Wheel.Key = 4;
-        else config.Hotkeys[key] = clone(defaultHotkeys[key]);
+        setBinding(config,key,clone(defaultHotkeys[key]));
       }
     }
   });
 }
 
 function renderHotkeys() {
-  const { Hotkeys, Wheel } = state.config;
   const labels = Object.assign({}, ...Object.values(keyGroups).map(([, keys]) => keys));
   const names = Object.keys(labels);
-  const shortcut = key => key === "Wheel" ? `F${Wheel.Key}` : displayHotkey(Hotkeys[key]);
+  const shortcut = key => displayHotkey(bindingFor(state.config,key));
   const conflicts = key => names.filter(other => other !== key && shortcut(key) !== "Отключено" && shortcut(other) === shortcut(key));
   const row = key => {
     const matches = conflicts(key);
     const warning = matches.length
       ? `<div class="limit hotkey-warning">Совпадает с действием «${matches.map(other => labels[other]).join("», «")}»</div>`
       : hotkeyRegistrationWarning(key);
-    const control = key === "Wheel"
-      ? `<select data-wheel-key aria-label="Клавиша колеса меток">${Array.from({ length: 12 }, (_, i) =>
-          `<option value="${i+1}" ${i+1 === Wheel.Key ? "selected" : ""}>F${i+1}</option>`).join("")}</select>
-          <button class="action" data-wheel-default>По умолчанию</button>`
-      : `<button class="action key-binding" data-hotkey="${key}">${hotkeyCapture === key ? "Нажмите сочетание…" : escapeHtml(shortcut(key))}</button>
+    const control = `<button class="action key-binding" data-hotkey="${key}">${hotkeyCapture === key ? "Нажмите сочетание…" : escapeHtml(shortcut(key))}</button>
          <button class="action" data-hotkey-default="${key}">По умолчанию</button>
          <button class="action" data-hotkey-clear="${key}">Очистить</button>`;
     return `<div class="key-row"><div class="compact-row"><span>${labels[key]}</span><div class="actions">${control}</div></div>${warning}</div>`;
@@ -3322,7 +3360,6 @@ function renderMonitor() {
       <option value="ThreeQuartersScreen" ${overlaySize === "ThreeQuartersScreen" ? "selected" : ""}>75% экрана</option>
       <option value="FullScreen" ${overlaySize === "FullScreen" ? "selected" : ""}>100% экрана</option>
     </select>`)}
-    ${settingRow("Показывать только в DayZ", `<input type="checkbox" data-general-check="ShowOnlyInGame" ${state.config.ShowOnlyInGame ? "checked" : ""}>`)}
     <h3>Монитор</h3>
     ${settingRow("Целевой монитор", `<select id="monitorSelect">${options}</select>`)}
     <div class="actions">
@@ -3361,7 +3398,6 @@ function renderBattlePass(settingsOnly = false) {
   const s = bp.settings;
   const tasks = bp.snapshot?.Tasks || [];
   const accent = /^#[0-9a-f]{6}$/i.test(s.AccentColor) ? s.AccentColor : "#00E2ED";
-  const updated = bp.snapshot?.UpdatedAt ? escapeHtml(new Date(bp.snapshot.UpdatedAt).toLocaleString()) : "";
   const monitors = [{ DeviceName: "", DisplayName: "Основной монитор" }, ...(state.monitors || [])];
   const monitorOptions = monitors.map(m => `<option value="${escapeHtml(m.DeviceName)}" ${m.DeviceName === (s.MonitorDeviceName || "") ? "selected" : ""}>${escapeHtml(m.DisplayName)}</option>`).join("");
   const taskCheck = (label, key) => settingRow(label, `<input type="checkbox" data-bp-check="${key}" ${s[key] ? "checked" : ""}>`);
@@ -3398,7 +3434,24 @@ function renderBattlePass(settingsOnly = false) {
     !section.scan.UseShared || Object.values(section.scan.Pages ?? {}).some(page => page?.UseSection === false));
   const taskResults = tasks.map(task => `<li class="compact-row"><div><div>${escapeHtml(task.Title)}</div><div class="limit">${escapeHtml(task.PageName ?? "")}</div></div><span class="compact-value">${escapeHtml(task.Completed ? "Готово" : task.ProgressText || "—")}</span></li>`).join("");
   if (settingsOnly) return `<h2>Настройки заданий</h2>
-  ${settingsDetails("tasks-scan-layout", "Страницы и количество заданий", `
+  ${settingsDetails("tasks-overlay", "Оверлей заданий", `
+    ${taskCheck("Показывать выполненные", "ShowCompleted")}
+    ${taskCheck("Показывать сезонные", "ShowSeasonal")}
+    ${taskCheck(`Показывать описания ${keyHint("ToggleBattlePassDescriptions")}`, "ShowTaskDescriptions")}
+    ${settingRow("Монитор", `<select data-bp-select="MonitorDeviceName">${monitorOptions}</select>`)}
+    ${taskNumber("Размер шрифта", "FontSize", 9, 28, 14)}
+    ${taskNumber("Непрозрачность", "Opacity", 40, 255, 230)}
+    <div class="field compact-row">
+      <label for="bp-accent">Цвет акцента</label>
+      <div class="bp-accent">
+        <input id="bp-accent" type="color" value="${accent}" title="Выбрать цвет">
+        <input id="bp-hex" type="text" value="${accent}" required pattern="#?[0-9A-Fa-f]{6}" spellcheck="false"
+          aria-label="HEX-код цвета" title="Шесть шестнадцатеричных цифр, например #00E2ED">
+        <button class="action" data-bp-classic-accent title="Вернуть прежний цвет заданий #FFA500">Классический оранжевый</button>
+        <button class="action" data-bp-reset-accent title="Вернуть бирюзовый цвет">Сбросить</button>
+      </div>
+    </div>`)}
+  ${settingsDetails("tasks-scan-layout", "Распознавание", `
     <div class="field compact-stack">
       <h3>Общие настройки</h3>
       ${pageCountInput("SharedPageCount", sharedPages)}
@@ -3417,35 +3470,13 @@ function renderBattlePass(settingsOnly = false) {
         const key = `${section.key}:${index + 1}`;
         return `<option value="${key}" ${s.CapturePage === key ? "selected" : ""}>Страница ${index + 1}</option>`;
       }).join("")}</optgroup>`).join("")}</select>`)}
-  `)}
-  ${settingsDetails("tasks-overlay", "Оверлей заданий", `
-    ${taskCheck("Показывать только в DayZ", "ShowOnlyInGame")}
-    ${taskCheck("Показывать выполненные", "ShowCompleted")}
-    ${taskCheck("Показывать сезонные", "ShowSeasonal")}
-    ${taskCheck(`Показывать описания ${keyHint("ToggleBattlePassDescriptions")}`, "ShowTaskDescriptions")}
-    ${taskCheck("Перемещение и изменение размера", "OverlayEditingEnabled")}
-    ${settingRow("Монитор", `<select data-bp-select="MonitorDeviceName">${monitorOptions}</select>`)}
-    ${taskNumber("Ширина, px", "Width", 220, 900, 360)}
-    ${taskNumber("Высота, px", "Height", 92, 850, 470)}
-    ${taskNumber("Размер шрифта", "FontSize", 9, 28, 14)}
-    ${taskNumber("Непрозрачность", "Opacity", 40, 255, 230)}
-    <div class="field compact-row">
-      <label for="bp-accent">Цвет акцента</label>
-      <div class="bp-accent">
-        <input id="bp-accent" type="color" value="${accent}" title="Выбрать цвет">
-        <input id="bp-hex" type="text" value="${accent}" required pattern="#?[0-9A-Fa-f]{6}" spellcheck="false"
-          aria-label="HEX-код цвета" title="Шесть шестнадцатеричных цифр, например #00E2ED">
-        <button class="action" data-bp-classic-accent title="Вернуть прежний цвет заданий #FFA500">Классический оранжевый</button>
-        <button class="action" data-bp-reset-accent title="Вернуть бирюзовый цвет">Сбросить</button>
-      </div>
-    </div>
-    <div class="actions"><button class="action" data-command="resetBattlePassOverlayBounds">Сбросить положение и размер оверлея</button></div>`)}
-  ${settingsDetails("tasks-diagnostics", "Зоны захвата и диагностика", `
+  ${settingsDetails("tasks-diagnostics", "Диагностика и очистка", `
     ${taskCheck("Сохранять отладочный снимок", "SaveDebugScreenshot")}
     <div class="actions">
       <button class="action" data-command="showBattlePassDebug">Открыть отладочный снимок</button>
       <button class="action danger" data-command="clearBattlePass">Очистить данные</button>
-    </div>`)}`;
+    </div>`)}
+  `)}`;
   return `<h2>Отслеживание заданий</h2>
     <div class="settings-workspace">
       <div class="compact-stack">
@@ -3461,10 +3492,12 @@ function renderBattlePass(settingsOnly = false) {
               </div>
             </div>`;
           }).join("")}
-          ${updated ? `<div class="limit">Обновлено ${updated}</div>` : ""}
         </div>
         <div class="field"><h3>Распознанные задания</h3>${taskResults ? `<ul class="task-result-list">${taskResults}</ul>` : '<div class="limit">Пока нет распознанных заданий.</div>'}</div>
-        ${taskCheck(`Показывать оверлей ${keyHint("ToggleBattlePassOverlay")}`, "OverlayVisible")}
+        <div class="field overlay-controls">
+          ${taskCheck(`Показывать оверлей ${keyHint("ToggleBattlePassOverlay")}`, "OverlayVisible")}
+          ${taskCheck("Показывать только в DayZ", "ShowOnlyInGame")}
+        </div>
       </div>
       <section class="field settings-side"><h3>Личные задачи</h3>
         ${(bp.manualTasks || []).map(task => renderManualTaskRow(task)).join("") || '<div class="limit">Личных задач пока нет.</div>'}
@@ -3530,6 +3563,7 @@ function renderDayZ(settingsOnly = false) {
             <button class="action" data-command="clearDayZMarkersFile" ${actionDisabled}>Искать автоматически</button>
           </div>
         </div>
+        ${settingsDetails("markers-advanced","Дополнительно",`
         ${settingRow("Запрещать запись при запущенном DayZ", `<input type="checkbox" ${settings.BlockWritesWhenDayZRunning ? "checked" : ""} data-dayz-check="BlockWritesWhenDayZRunning">`)}
         ${settingsDetails("markers-backups", "Резервные копии", `
           ${settingRow("Максимум копий", `<input type="number" min="1" max="100" value="${settings.BackupLimit}" data-dayz-number="BackupLimit">`)}
@@ -3541,7 +3575,8 @@ function renderDayZ(settingsOnly = false) {
           ${settings.AutoPort ? "" : settingRow("Порт API", `<input type="number" min="1" max="65535" value="${settings.Port}" data-dayz-number="Port">`)}
           ${settingRow("Разрешить localhost:8000", `<input type="checkbox" ${settings.AllowDevelopmentOrigin ? "checked" : ""} data-dayz-check="AllowDevelopmentOrigin">`)}
           <div class="actions"><button class="action" data-command="openRuntimeLog">Открыть журнал</button></div>
-          <div class="limit">DayZ-Map.ru Companion не аффилирован и не авторизован Bohemia Interactive a.s. DAYZ является товарным знаком Bohemia Interactive a.s.</div>`)}`;
+          <div class="limit">DayZ-Map.ru Companion не аффилирован и не авторизован Bohemia Interactive a.s. DAYZ является товарным знаком Bohemia Interactive a.s.</div>`)}
+        `)}`;
   return `<h2>Синхронизация меток</h2>
     <div class="settings-workspace">
       <div class="compact-stack">
@@ -3581,7 +3616,7 @@ function renderUpdates() {
   const status = info.ErrorMessage
     ? `Не удалось проверить обновление: ${escapeHtml(info.ErrorMessage)}`
     : info.IsUpdateAvailable
-      ? `<strong>Доступна новая версия ${escapeHtml(info.LatestVersion)}</strong>`
+      ? "<strong>Доступно обновление</strong>"
       : "Установлена актуальная версия.";
   const published = info.PublishedAt ? new Date(info.PublishedAt).toLocaleDateString() : "";
   const notes = (info.ReleaseNotes || "").trim() || "Описание версии не указано.";
@@ -3591,7 +3626,6 @@ function renderUpdates() {
       ${progressHtml}
       <div class="field">
         <div class="update-status" role="status">${status}</div>
-        <div class="compact-row"><span>Текущая версия</span><span class="compact-value">${escapeHtml(info.CurrentVersion)}</span></div>
         <div class="compact-row"><span>Последняя версия</span><span class="compact-value">${escapeHtml(info.LatestVersion || "—")}${published ? " · " + escapeHtml(published) : ""}</span></div>
       </div>
       <section class="field update-notes-slot"><h3>Описание версии</h3><div class="release-notes">${renderMarkdown(notes)}</div></section>
@@ -3657,7 +3691,6 @@ function bindEditorEvents() {
   document.querySelectorAll("[data-performance-check]").forEach(input => input.addEventListener("change", () => updateDayZ(settings => {
     settings.Performance ||= {};
     settings.Performance[input.dataset.performanceCheck] = input.checked;
-    if (input.dataset.performanceCheck === "EditingEnabled" && input.checked) settings.Performance.ShowOverlay = true;
     if (!["ShowFps", "ShowPing", "ShowFrameTime", "ShowOnePercentLow", "ShowJitter", "ShowFrameGraph"].some(key => settings.Performance[key])) settings.Performance.ShowFps = true;
   })));
   document.querySelectorAll("[data-performance-number]").forEach(input => {
@@ -3678,8 +3711,10 @@ function bindEditorEvents() {
     if (key === "VerticalLayout" && settings.Performance.VerticalLayout) settings.Performance.Height = Math.max(settings.Performance.Height, 64);
   })));
   document.querySelector("[data-performance-reset]")?.addEventListener("click", () => updateDayZ(settings => {
-    const { Enabled, QueryPort, ShowOverlay, ShowOnlyInGame } = settings.Performance;
-    settings.Performance = { ...clone(state.performanceDefaults), Enabled, QueryPort, ShowOverlay, ShowOnlyInGame };
+    const defaults = clone(state.performanceDefaults);
+    for (const key of ["Enabled", "QueryPort", "ShowOverlay", "ShowOnlyInGame", "MonitorDeviceName", "Left", "Top", "Width", "Height"])
+      defaults[key] = settings.Performance[key];
+    settings.Performance = defaults;
   }));
   const portForm = document.querySelector("[data-performance-port-form]");
   if (portForm) {
@@ -3741,6 +3776,10 @@ function bindEditorEvents() {
   });
   document.querySelectorAll("[data-check]").forEach(input => {
     input.addEventListener("change", () => updateProfile(p => setPath(p, input.dataset.check, input.checked)));
+  });
+  document.querySelector("[data-crosshair-overlay]")?.addEventListener("change", event => {
+    state.config.OverlayVisible = event.target.checked;
+    post({type:"overlayVisibility", visible:event.target.checked});
   });
   document.querySelectorAll("[data-general-check]").forEach(input => {
     input.addEventListener("change", () => update(config => config[input.dataset.generalCheck] = input.checked));
@@ -3854,11 +3893,8 @@ function bindEditorEvents() {
   document.querySelector("[data-wheel-enabled]")?.addEventListener("change", e => update(c => c.Wheel.Enabled = e.target.checked));
   document.querySelectorAll("[data-wheel-profile]").forEach(input =>
     input.addEventListener("change", () => update(c => c.Wheel.Profiles[input.dataset.wheelProfile] = input.value)));
-  document.querySelector("[data-wheel-key]")?.addEventListener("change", e => update(c => c.Wheel.Key = Number(e.target.value)));
   document.querySelector("[data-wheel-mode]")?.addEventListener("change", e => update(c => c.Wheel.Mode = e.target.value));
-  document.querySelectorAll("[data-wheel-slot]").forEach(input =>
-    input.addEventListener("change", () => update(c => c.Wheel.Labels[Number(input.dataset.wheelSlot)] = input.value)));
-  document.querySelector("[data-wheel-reset]")?.addEventListener("click", () => update(c => c.Wheel.Labels = [...state.wheelDefaults]));
+  document.querySelector("[data-wheel-reset]")?.addEventListener("click", () => update(c => {c.Wheel.Labels = [...state.wheelDefaults];c.Wheel.Colors=Array(8).fill(null)}));
   document.querySelectorAll("[data-overlay-size]").forEach(input => {
     input.addEventListener("change", () => update(config => config.OverlayWindowSize = input.value));
   });
@@ -3915,7 +3951,6 @@ function bindEditorEvents() {
     button.addEventListener("click", () => updateProfile(p => mutateImage(p.ImageLayer, button.dataset.image)));
   });
   document.querySelectorAll("[data-reset-keys]").forEach(button => button.addEventListener("click", () => resetKeys(button.dataset.resetKeys)));
-  document.querySelector("[data-wheel-default]")?.addEventListener("click", () => update(config => config.Wheel.Key = 4));
   document.querySelectorAll("[data-hotkey]").forEach(button => {
     button.addEventListener("click", () => {
       hotkeyCapture = button.dataset.hotkey;
@@ -4113,10 +4148,10 @@ function bindEditorEvents() {
     });
   }
   document.querySelectorAll("[data-hotkey-clear]").forEach(button => {
-    button.addEventListener("click", () => update(config => config.Hotkeys[button.dataset.hotkeyClear].Enabled = false));
+    button.addEventListener("click", () => update(config => bindingFor(config,button.dataset.hotkeyClear).Enabled = false));
   });
   document.querySelectorAll("[data-hotkey-default]").forEach(button => {
-    button.addEventListener("click", () => update(config => config.Hotkeys[button.dataset.hotkeyDefault] = clone(defaultHotkeys[button.dataset.hotkeyDefault])));
+    button.addEventListener("click", () => update(config => setBinding(config,button.dataset.hotkeyDefault,clone(defaultHotkeys[button.dataset.hotkeyDefault]))));
   });
   const profileSelect = document.getElementById("profileSelect");
   if (profileSelect) profileSelect.addEventListener("change", event => {
@@ -4249,6 +4284,9 @@ function currentPreset(p) {
 
 function normalizeKey(event) {
   const aliases = { ArrowLeft: "Left", ArrowRight: "Right", ArrowUp: "Up", ArrowDown: "Down", " ": "Space", PrintScreen: "Snapshot" };
+  if (/^Numpad[0-9]$/.test(event.code)) return "NumPad"+event.code.slice(-1);
+  const codes={Minus:"OemMinus",Equal:"Oemplus",BracketLeft:"OemOpenBrackets",BracketRight:"OemCloseBrackets",Backslash:"OemPipe",Semicolon:"OemSemicolon",Quote:"OemQuotes",Comma:"Oemcomma",Period:"OemPeriod",Slash:"OemQuestion",Backquote:"Oemtilde",NumpadAdd:"Add",NumpadSubtract:"Subtract",NumpadMultiply:"Multiply",NumpadDivide:"Divide",NumpadDecimal:"Decimal",Backspace:"Back"};
+  if(codes[event.code])return codes[event.code];
   if (aliases[event.key]) return aliases[event.key];
   if (/^Key[A-Z]$/.test(event.code)) return event.code.slice(3);
   if (/^Digit[0-9]$/.test(event.code)) return "D" + event.code.slice(5);
@@ -4258,7 +4296,7 @@ function normalizeKey(event) {
 document.addEventListener("pointerdown", () => {
   if (!hotkeyCapture) return;
   const button = document.querySelector(`[data-hotkey="${hotkeyCapture}"]`);
-  if (button) button.textContent = displayHotkey(state.config.Hotkeys[hotkeyCapture]);
+  if (button) button.textContent = displayHotkey(bindingFor(state.config,hotkeyCapture));
   hotkeyCapture = null;
 });
 
@@ -4270,14 +4308,14 @@ document.addEventListener("keydown", event => {
   if (["Control", "Alt", "Shift", "Meta"].includes(key)) return;
   const target = hotkeyCapture;
   hotkeyCapture = null;
-  update(config => config.Hotkeys[target] = {
+  update(config => setBinding(config,target,{
     Enabled: true,
     Key: key,
     Control: event.ctrlKey,
     Alt: event.altKey,
     Shift: event.shiftKey,
     Win: event.metaKey
-  });
+  }));
 });
 
 document.addEventListener("click", event => {
@@ -4380,7 +4418,9 @@ function refreshPlayerPositionStatus() {
   const data = state.playerPosition || {};
   const settings = data.settings || {};
   if (last) last.textContent = Number.isInteger(settings.LastX) ? `X ${settings.LastX} · Y ${settings.LastY} · Z ${settings.LastZ}` : "—";
-  const message = settings.LastError || (settings.Enabled ? data.feedback : "") || "";
+  const message = (settings.Enabled && !settings.Paused) || !last
+    ? settings.LastError || (settings.Enabled ? data.feedback : "") || ""
+    : "";
   error.textContent = message;
   error.hidden = !message;
   error.classList.toggle("hotkey-warning", Boolean(settings.LastError));
@@ -4445,7 +4485,7 @@ window.DayZMapCompanion = {
   },
   sessionMapFailed() {
     const status = document.querySelector("[data-session-map-status]");
-    if (status) status.textContent = "Не удалось загрузить карту. Проверьте подключение.";
+    if (status) status.title = "Не удалось загрузить карту. Проверьте подключение.";
   },
   receivePerformancePlacement(placement) {
     if (!state?.dayZ?.settings?.Performance) return;
@@ -4459,6 +4499,8 @@ window.DayZMapCompanion = {
     if (!state) return;
     state.performance = value;
     if (markerImportBlockReason !== undefined) state.markerImportBlockReason = markerImportBlockReason;
+    sampleMetrics(value);
+    refreshLive();
     refreshOverview();
     refreshPerformanceStatus();
   },
@@ -4468,6 +4510,10 @@ window.DayZMapCompanion = {
   },
   receiveState(next) {
     const previous = state;
+    next.interfaceData ??= {};
+    next.account ??= {};
+    observeChanges(previous,next);
+    if (!previous && !next.openTab && (pageNames[next.config.Interface?.Home] || next.config.Interface?.Home === "image")) selectEditorTab(next.config.Interface.Home);
     const wasDayZStatusPending = dayZStatusPending;
     if (dayZStatusPending && next.dayZ) {
       dayZStatusPending = false;
@@ -4476,7 +4522,7 @@ window.DayZMapCompanion = {
         ? `Готово: файл ${status.FileWritable ? "проверен и доступен для записи" : "найден, но требует внимания"}.`
         : "Поиск завершён: PrivateMarkers.json не найден.";
     }
-    if (previous && !next.openTab && isEditingValueControl()) {
+    if (previous && !next.openTab && !wasDayZStatusPending && isEditingValueControl()) {
       state = keepEditedState(previous, next);
       refreshSessionMarkers();
       setCrosshairPreview(state.preview);
@@ -4485,10 +4531,12 @@ window.DayZMapCompanion = {
     }
     const needsRender = renderDataChanged(previous, next) || wasDayZStatusPending || !!next.openTab;
     state = next;
+    refreshLive();
     if (next.openTab) {
       selectEditorTab(next.openTab);
     }
     if (needsRender && (activeTab !== "overview" || !previous || next.openTab)) render();
+    else if (activeTab === "overview" && previous?.update?.IsUpdateAvailable !== next.update?.IsUpdateAvailable) {renderSidebar();refreshOverview();}
     else {
       refreshOverview();
       refreshPlayerPositionStatus();
@@ -4505,10 +4553,7 @@ window.DayZMapCompanion = {
     treasureProfileId = id;
   },
   showError(message) {
-    const toast = document.getElementById("toast");
-    toast.textContent = message;
-    toast.classList.add("show");
-    setTimeout(() => toast.classList.remove("show"), 4200);
+    notice(message,false);
   }
 };
 
@@ -4531,6 +4576,8 @@ function schedulePreviewResize() {
 new ResizeObserver(schedulePreviewResize).observe(document.getElementById("preview"));
 new ResizeObserver(syncTreasureCaptureLayout).observe(document.getElementById("editor"));
 window.addEventListener("resize", schedulePreviewResize);
+window.addEventListener("resize", syncTreasureCaptureLayout);
+/*editor-script*/
 post({ type: "ready" });
 </script>
 </body>

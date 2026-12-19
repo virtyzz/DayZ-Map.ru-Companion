@@ -12,7 +12,7 @@ internal static class CrosshairRenderer
     private static long cachedImageLength;
     private static Bitmap? cachedImage;
 
-    public static Bitmap RenderBitmap(Size size, CrosshairProfile profile)
+    public static Bitmap RenderBitmap(Size size, CrosshairProfile profile, int scalePercent = 100, Point offset = default)
     {
         var bitmap = new Bitmap(size.Width, size.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
         using var graphics = Graphics.FromImage(bitmap);
@@ -21,6 +21,12 @@ internal static class CrosshairRenderer
         graphics.PixelOffsetMode = PixelOffsetMode.Half;
 
         var center = new PointF(size.Width / 2f, size.Height / 2f);
+        if (scalePercent != 100 || !offset.IsEmpty)
+        {
+            graphics.TranslateTransform(center.X + offset.X, center.Y + offset.Y);
+            graphics.ScaleTransform(scalePercent / 100f, scalePercent / 100f);
+            graphics.TranslateTransform(-center.X, -center.Y);
+        }
         DrawImageLayer(graphics, center, profile.ImageLayer);
 
         if (!profile.ProceduralEnabled)

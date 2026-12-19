@@ -1,9 +1,61 @@
 using System.Diagnostics;
+using System.Drawing;
+using Edge = CrosshairMarker.LiveLayoutForm.Edge;
+using Piece = CrosshairMarker.LiveLayoutForm.Piece;
 using System.Runtime.InteropServices;
 using CrosshairMarker;
 
 internal static class OverlayWindowTests
 {
+    public static void LiveLayout() => RunOnSta(() =>
+    {
+        Size size = new(1100, 680);
+        Rectangle corner = new(740, 0, 360, 410);
+        var resized = LiveLayoutForm.Adjust(Piece.Tasks,corner,Edge.Right|Edge.Bottom,100,60,size,false);
+        if (resized != new Rectangle(740,0,360,470)) throw new Exception("Right edge drift");
+        foreach (var piece in Enum.GetValues<Piece>())
+        foreach (var edge in new[] { Edge.Right,Edge.Left,Edge.Top,Edge.Bottom,Edge.Left|Edge.Top,
+            Edge.Right|Edge.Top,Edge.Left|Edge.Bottom,Edge.Right|Edge.Bottom })
+        {
+            var r = new Rectangle(320,130,320,320);
+            var next = LiveLayoutForm.Adjust(piece,r,edge,25,25,size,false);
+            if (r==next || (edge.HasFlag(Edge.Left) && next.Right!=r.Right)
+                || (edge.HasFlag(Edge.Right) && next.Left!=r.Left)
+                || (edge.HasFlag(Edge.Top) && next.Bottom!=r.Bottom)
+                || (edge.HasFlag(Edge.Bottom) && next.Top!=r.Top))
+                throw new Exception($"Anchor failed {piece} {edge}");
+        }
+        using var game = new System.Windows.Forms.Form { ClientSize=size };
+        game.Show();
+        var area=game.RectangleToScreen(game.ClientRectangle);
+        using var layout = new LiveLayoutForm(area,game.Handle,new AppConfig(),new BattlePassSettings {Left=740,Top=0,Height=410},
+            new BattlePassSnapshot(),[],new PerformanceSettings(),new PerformanceSnapshot(),Piece.Tasks);
+        bool shown=false;
+        layout.Shown += (_,_)=>shown=true;
+        layout.Show();
+        PumpUntil(()=>shown && layout.Visible && IsTopmost(layout));
+        if (layout.Bounds!=area) throw new Exception("Layout does not cover the game client");
+        if (Environment.GetEnvironmentVariable("COMPANION_UI_PREVIEW") is { } output)
+        {
+            Directory.CreateDirectory(output);
+            using var image=layout.Snapshot();
+            image.Save(Path.Combine(output,"live-layout.png"),System.Drawing.Imaging.ImageFormat.Png);
+        }
+        PostMessage(layout.Handle,0x100,0x25,0);
+        PumpUntil(()=>layout.Changed(Piece.Tasks));
+        PostMessage(layout.Handle,0x100,0x27,0);
+        PumpUntil(()=>!layout.Changed(Piece.Tasks));
+        static nint At(int x,int y) => (y<<16)|x;
+        PostMessage(layout.Handle,0x201,1,At(1096,406));
+        PostMessage(layout.Handle,0x200,1,At(1160,466));
+        PostMessage(layout.Handle,0x202,0,At(1160,466));
+        PumpUntil(()=>layout.Changed(Piece.Tasks));
+        var tasks=new BattlePassSettings();
+        layout.ApplyTo(new AppConfig(),tasks,new PerformanceSettings());
+        if (tasks.Left!=740 || tasks.Width!=360 || tasks.Height!=470) throw new Exception("Mouse drag shifted tasks");
+        layout.Hide();
+    },"Live layout failed");
+
     public static void WheelSettings()
     {
         var config = new AppConfig { Wheel = new() { Mode = "locked", Key = 0, Labels = ["Вода", " "] } };
@@ -13,8 +65,17 @@ internal static class OverlayWindowTests
         var copy = config.Clone();
         copy.Wheel.Profiles["user:cherno"] = "dest";
         copy.Wheel.Labels[0] = "Дом";
+        copy.Wheel.Colors[0] = "#1188FF";
+        copy.Wheel.Binding = new HotkeyBinding(System.Windows.Forms.Keys.H) { Control = false, Alt = true };
+        copy.AimScale = 140;
+        copy.Wheel.Diameter = 512;
         var restored = System.Text.Json.JsonSerializer.Deserialize<AppConfig>(System.Text.Json.JsonSerializer.Serialize(copy))!;
         restored.Normalize();
+        if (config.Wheel.Colors[0] != null || restored.Wheel.Colors[0] != "#1188FF" || restored.Wheel.Binding.DisplayText != "Alt+H"
+            || restored.AimScale != 140 || restored.Wheel.Diameter != 512) throw new Exception("Wheel style and shortcut persistence");
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<RadialSettings>("""{"Key":9}""")!;
+        legacy.Normalize();
+        if (legacy.Binding.DisplayText != "F9") throw new Exception("Legacy key migration");
         if (config.Wheel.Profiles.Count != 0 || restored.Wheel.Profiles["user:cherno"] != "dest") throw new Exception("Profile persistence");
         if (config.Wheel.Labels[0] != "Вода" || restored.Wheel.Labels[0] != "Дом") throw new Exception("Sector persistence");
         if (RadialWheel.Sector(10, -5) != -1 || RadialWheel.Step(-1, -1) != 7 || RadialWheel.Step(7, 1) != 0)
@@ -28,6 +89,15 @@ internal static class OverlayWindowTests
         }
     }
 
+    // During scripted movement the test still opens a real wheel, but ignores WM_INPUT
+    // originating from the desktop mouse while the message loop pumps key releases.
+    private sealed class ScriptedMouse(RadialWheel wheel) : System.Windows.Forms.IMessageFilter, IDisposable
+    {
+        public bool PreFilterMessage(ref System.Windows.Forms.Message message) =>
+            message.Msg == 0x00FF && message.HWnd == wheel.Handle;
+        public void Dispose() => System.Windows.Forms.Application.RemoveMessageFilter(this);
+    }
+
     public static void WheelPreview() => RunOnSta(() =>
     {
         using var owner = new System.Windows.Forms.Form { Width = 800, Height = 600 };
@@ -36,7 +106,7 @@ internal static class OverlayWindowTests
             () => GameWindowActivity.GetVisibleWindowState(owner.Handle));
         var deliveries = 0;
         string? submitted = null;
-        wheel.SaveMarker = (_, name) => { deliveries++; submitted = name; return Task.FromResult("OK"); };
+        wheel.SaveMarker = (settings, index) => { deliveries++; submitted = settings.Labels[index]; return Task.FromResult("OK"); };
         owner.Show();
         owner.Activate();
         PumpUntil(() => GetActiveWindow() == owner.Handle);
@@ -63,6 +133,8 @@ internal static class OverlayWindowTests
             if (GetActiveWindow() != owner.Handle) throw new Exception("Preview did not close");
             if (deliveries != 0) throw new Exception("Preview must not upload marks");
         }
+        using var scripted = new ScriptedMouse(wheel);
+        System.Windows.Forms.Application.AddMessageFilter(scripted);
         var settings = new RadialSettings { Mode = "mouse", Enabled = true };
         settings.Labels[2] = "Вода";
         wheel.Configure(settings);
@@ -72,7 +144,7 @@ internal static class OverlayWindowTests
         if (deliveries != 0) throw new Exception("Sent before release");
         keys.Clear();
         PumpUntil(() => deliveries == 1);
-        if (submitted != "Вода") throw new Exception("Wrong configured sector");
+        if (submitted != "Вода") throw new Exception($"Wrong configured sector: {submitted}, expected Вода");
         wheel.Configure(settings);
         keys.Add((int)System.Windows.Forms.Keys.F4);
         PumpUntil(() => IsWindowVisible(wheel.Handle));
@@ -80,6 +152,15 @@ internal static class OverlayWindowTests
         keys.Add((int)System.Windows.Forms.Keys.Escape);
         PumpUntil(() => !IsWindowVisible(wheel.Handle));
         if (deliveries != 1) throw new Exception("Escape must not send");
+        keys.Clear();
+        settings.Binding = new HotkeyBinding(System.Windows.Forms.Keys.H) { Control=false, Alt=true };
+        wheel.Configure(settings);
+        keys.Add(18);
+        keys.Add((int)System.Windows.Forms.Keys.H);
+        PumpUntil(() => IsWindowVisible(wheel.Handle));
+        wheel.ApplyRelativeMotion(100,0);
+        keys.Clear();
+        PumpUntil(() => deliveries==2);
     }, "Wheel preview");
 
     public static void PerformanceVisibilityFollowsGame()

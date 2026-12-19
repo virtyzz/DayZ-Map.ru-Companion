@@ -124,7 +124,7 @@ internal sealed class DayZCompanionServer : IDisposable
                     break;
                 case ("GET", "/api/v1/markers"):
                     var blocks = markers.ReadBlocks();
-                    LastOperation = $"{DateTime.Now:HH:mm:ss}: загружено блоков DayZ: {blocks.Count}.";
+                    LastOperation = $"{DateTime.Now:dd.MM.yyyy HH:mm:ss}: загружено блоков DayZ: {blocks.Count}.";
                     await WriteJsonAsync(context.Response, 200, new { ok = true, blocks });
                     break;
                 case ("POST", "/api/v1/import"):
@@ -146,18 +146,18 @@ internal sealed class DayZCompanionServer : IDisposable
         }
         catch (DayZCompanionException ex)
         {
-            LastOperation = $"{DateTime.Now:HH:mm:ss}: {ex.Message}";
+            LastOperation = $"{DateTime.Now:dd.MM.yyyy HH:mm:ss}: {ex.Message}";
             await WriteJsonAsync(context.Response, 400, new { ok = false, message = ex.Message });
         }
         catch (JsonException)
         {
-            LastOperation = $"{DateTime.Now:HH:mm:ss}: тело запроса не является корректным JSON.";
+            LastOperation = $"{DateTime.Now:dd.MM.yyyy HH:mm:ss}: тело запроса не является корректным JSON.";
             await WriteJsonAsync(context.Response, 400, new { ok = false, message = "Тело запроса должно быть корректным JSON." });
         }
         catch (Exception ex)
         {
             AppRuntimeLog.Error("DayZ Companion request failed", ex);
-            LastOperation = $"{DateTime.Now:HH:mm:ss}: внутренняя ошибка Companion.";
+            LastOperation = $"{DateTime.Now:dd.MM.yyyy HH:mm:ss}: внутренняя ошибка Companion.";
             await WriteJsonAsync(context.Response, 500, new { ok = false, message = "Внутренняя ошибка Companion." });
         }
         finally
@@ -178,7 +178,7 @@ internal sealed class DayZCompanionServer : IDisposable
             GetString(root, "mode"),
             GetMarkers(root));
         var result = markers.Import(request);
-        LastOperation = $"{DateTime.Now:HH:mm:ss}: импортировано {result.Imported}, обновлено {result.Updated}.";
+        LastOperation = $"{DateTime.Now:dd.MM.yyyy HH:mm:ss}: импортировано {result.Imported}, обновлено {result.Updated}.";
         await WriteJsonAsync(context.Response, 200, new { ok = true, imported = result.Imported, updated = result.Updated, backup = result.Backup });
     }
 

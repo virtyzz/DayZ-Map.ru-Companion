@@ -92,7 +92,7 @@ assert.match(sharingHtml, /Выбранные профили/);
 const settingsHtml = vm.runInContext('renderPlayerPosition(true)', sharingContext);
 assert.doesNotMatch(sharingHtml, /data-position-centering-block/);
 assert.doesNotMatch(settingsHtml, /data-position-visibility/);
-assert.match(settingsHtml, /data-command="selectPlayerPositionRegion"[\s\S]*data-settings-disclosure="position-display"/);
+assert.match(settingsHtml, /data-settings-disclosure="position-display"[\s\S]*data-settings-disclosure="position-diagnostics"[\s\S]*data-command="selectPlayerPositionRegion"/);
 assert.match(settingsHtml, /data-settings-disclosure="position-diagnostics"[\s\S]*data-command="testPlayerPosition"/);
 assert.match(sharingHtml, /data-position-profile value="a" checked/);
 assert.match(sharingHtml, /data-position-profile value="b" checked/);

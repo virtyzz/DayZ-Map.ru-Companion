@@ -38,6 +38,7 @@ var tests = new (string Name, Action Run)[]
     ("GPS optimization glyph cache", GpsOptimizationTests.Glyphs),
     ("GPS optimization persistent OCR", GpsOptimizationTests.Worker),
     ("GPS has no local HTTP endpoints", () => GpsOptimizationTests.NoLocalGps().GetAwaiter().GetResult()),
+    ("Live layout anchors and layered window", OverlayWindowTests.LiveLayout),
     ("Radial wheel selection and persistence", OverlayWindowTests.WheelSettings),
     ("Radial wheel cloud delivery", WheelDeliveryTests.Run),
     ("Radial wheel four preview windows", OverlayWindowTests.WheelPreview),
@@ -208,6 +209,10 @@ static void CreatesBackup()
     var result = fixture.Service.Import(Request("server.example:2302", "replace", """[{"uid":"one"}]"""));
     True(File.Exists(result.Backup), "backup не создан");
     True(File.ReadAllText(result.Backup).Trim() == "[]", "backup не содержит исходный файл");
+    var checkedBeforeWrite = false;
+    fixture.Service.Restore(result.Backup, () => checkedBeforeWrite = true);
+    True(checkedBeforeWrite && fixture.Service.ReadBlocks().Count == 0, "backup не восстановлен");
+    True(fixture.Service.GetBackups().Count == 2, "нет копии перед восстановлением");
 }
 
 static void BackupCleanupAppliesBothPolicies()

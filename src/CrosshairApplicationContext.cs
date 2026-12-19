@@ -101,13 +101,13 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
             editor?.ApplyPerformancePlacement(placement);
         };
         performanceMonitor = new PerformanceHelperClient();
-        wheel.SaveMarker = (settings, label) =>
+        wheel.SaveMarker = (settings, index) =>
         {
             var owner = account.Session ?? throw new DayZCompanionException("Войдите в аккаунт Companion");
-            return WheelMarkerDelivery.SendAsync(settings, label,
+            return WheelMarkerDelivery.SendAsync(settings, settings.Labels[index],
                 account.GetDestinations(owner.User.Id, includeOfflineMaps: false),
                 playerPositionMapBridge.GetLatestPosition(), performanceMonitor.Snapshot,
-                batch => account.SendTreasuresAsync(owner, batch, batch.Coordinates, CancellationToken.None));
+                batch => account.SendTreasuresAsync(owner, batch, batch.Coordinates, CancellationToken.None), settings.Colors[index]);
         };
         performanceMonitor.EnableRejected += _ =>
         {
@@ -179,15 +179,18 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
 
         if (!config.StartMinimizedToTray)
         {
-            OpenOverview();
+            OpenEditor(config.Interface.Home);
         }
     }
 
-    private void ToggleOverlay()
+    private void ToggleOverlay() => SetOverlayVisibility(!config.OverlayVisible);
+
+    private void SetOverlayVisibility(bool visible)
     {
-        config.OverlayVisible = !config.OverlayVisible;
+        config.OverlayVisible = visible;
         overlay.ApplySettings(config);
         store.SaveAtomic(config);
+        if (editor is { IsDisposed: false }) editor.ApplyExternalConfig(config);
     }
 
     private void OpenBattlePassTasks()
@@ -226,13 +229,6 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
     private void ToggleBattlePassOverlay()
     {
         battlePassSettings.OverlayVisible = !battlePassSettings.OverlayVisible;
-        SaveBattlePassSettings(battlePassSettings);
-    }
-
-    private void ToggleBattlePassEditing()
-    {
-        battlePassSettings.OverlayVisible = true;
-        battlePassSettings.OverlayEditingEnabled = !battlePassSettings.OverlayEditingEnabled;
         SaveBattlePassSettings(battlePassSettings);
     }
 
@@ -320,15 +316,9 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
             case "showBattlePassDebug": OpenBattlePassDebugScreenshot(); break;
             case "previewBattlePassZones": PreviewBattlePassZones(); break;
             case "calibrateBattlePassZones": CalibrateBattlePassZones(); break;
-            case "resetBattlePassOverlayBounds": ResetBattlePassOverlayBounds(); break;
         }
     }
 
-    private void ResetBattlePassOverlayBounds()
-    {
-        battlePassSettings.ResetOverlayBounds();
-        SaveBattlePassSettings(battlePassSettings);
-    }
 
     private async void CalibrateBattlePassZones(BattlePassSection? section = null, BattlePassPage? page = null)
     {
@@ -408,6 +398,74 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         treasureCaptureService.CaptureAndQueue();
     }
 
+    private bool arranging;
+
+    private void EditLiveLayout(LiveLayoutForm.Piece selected)
+    {
+        if (arranging || editor is not { IsDisposed:false } owner) return;
+        var game = GameWindowActivity.GetVisibleDayZWindow();
+        var area = game?.ClientBounds ?? Screen.FromControl(owner).Bounds;
+        if (area.Width < 820 || area.Height < 400)
+        {
+            MessageBox.Show(owner, "Увеличьте окно DayZ хотя бы до 820 × 400.", "Оверлеи");
+            return;
+        }
+        arranging = true;
+        try
+        {
+            using var layout = new LiveLayoutForm(area,game?.Handle ?? IntPtr.Zero,config.Clone(),battlePassSettings,
+                battlePassStore.LoadSnapshot(),battlePassStore.LoadManualTasks(),dayZSettings.Performance.Clone(),performanceMonitor.Snapshot,selected);
+            battlePassOverlay.SuspendVisibility();
+            try
+            {
+                overlay.SetLayoutActive(true);
+                performanceOverlay.SetLayoutActive(true);
+                var paused = config.Wheel.Clone();
+                paused.Enabled = false;
+                wheel.Configure(paused);
+                hotkeys.UnregisterAll();
+                owner.Hide();
+                if (game != null) RaiseGameWindow(game.Handle);
+                if (layout.ShowDialog() != DialogResult.OK) return;
+                layout.ApplyTo(config,battlePassSettings,dayZSettings.Performance);
+                if (layout.Changed(LiveLayoutForm.Piece.Aim) || layout.Changed(LiveLayoutForm.Piece.Wheel))
+                {
+                    store.SaveAtomic(config);
+                    overlay.ApplySettings(config);
+                    owner.ApplyExternalConfig(config);
+                }
+                if (layout.Changed(LiveLayoutForm.Piece.Tasks)) SaveBattlePassSettings(battlePassSettings);
+                if (layout.Changed(LiveLayoutForm.Piece.Metrics))
+                {
+                    dayZSettingsStore.Save(dayZSettings);
+                    owner.ApplyDayZState(dayZSettings,dayZCompanion.GetStatus(performanceMonitor.Snapshot.Server));
+                }
+            }
+            finally
+            {
+                if (!exitInProgress)
+                {
+                    if (!owner.IsDisposed) { owner.Show(); owner.Activate(); }
+                    battlePassOverlay.ResumeVisibility();
+                    overlay.SetLayoutActive(false);
+                    performanceOverlay.Apply(dayZSettings.Performance,performanceMonitor.Snapshot);
+                    performanceOverlay.SetLayoutActive(false);
+                    wheel.Configure(config.Wheel);
+                    RegisterConfiguredHotkeys();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppRuntimeLog.Error("Overlay arrangement failed",ex);
+            MessageBox.Show("Не удалось настроить оверлеи. " + ex.Message, "Расположение оверлеев");
+        }
+        finally { arranging = false; }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint="SetForegroundWindow")]
+    private static extern bool RaiseGameWindow(IntPtr handle);
+
     private void OpenEditor(string tab)
     {
         if (editor is { IsDisposed: false })
@@ -418,7 +476,9 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         }
 
         editor = new EditorForm(config, updateService, dayZSettings, dayZCompanion.GetStatus(performanceMonitor.Snapshot.Server), battlePassSettings, battlePassStore.LoadSnapshot(), treasureStore, treasureCaptureService, treasureMapBridge, playerPositionMapBridge, playerPositionCaptureService, tab, account, positionSync);
+        editor.LiveLayoutRequested += EditLiveLayout;
         editor.WheelPreviewRequested += () => wheel.Preview(editor.Handle);
+        editor.OverlayVisibilityChanged += SetOverlayVisibility;
         editor.ConfigChanged += nextConfig =>
         {
             var startupChanged = config.StartWithWindows != nextConfig.StartWithWindows;
@@ -523,6 +583,12 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
             editor.ApplyBattlePassState(battlePassSettings, battlePassStore.LoadSnapshot());
         };
         editor.ExitRequested += ExitApplication;
+        editor.FormClosing += (_, e) =>
+        {
+            if (exitInProgress || !config.Interface.ExitOnClose || e.CloseReason != CloseReason.UserClosing) return;
+            e.Cancel = true;
+            editor.BeginInvoke(new Action(ExitApplication));
+        };
         editor.UpdateRequested += async () => await InstallUpdateAsync();
         editor.UpdateCancelRequested += () => { if (updateService.Progress.CanCancel) updateCancellation?.Cancel(); };
         editor.Show();
@@ -530,6 +596,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
 
     private async Task CheckForUpdateAsync()
     {
+        if (!config.Interface.AutoUpdate) return;
         if (updateCheckInProgress) return;
         updateCheckInProgress = true;
         try

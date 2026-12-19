@@ -52,8 +52,16 @@ internal sealed class PerformanceOverlayForm : Form
         RenderOverlay();
     }
 
+    private bool layoutActive;
+    public void SetLayoutActive(bool active)
+    {
+        layoutActive = active;
+        RefreshVisibility();
+    }
+
     private void RefreshVisibility()
     {
+        if (layoutActive) { Hide(); return; }
         if (IsDisposed) return;
         // Editing is an explicit preview so the user can position the overlay
         // from the settings window without switching back to the game.

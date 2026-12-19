@@ -6,6 +6,16 @@ internal sealed class RadialSettings
 {
     public bool Enabled { get; set; }
     public int Key { get; set; } = 4;
+    private HotkeyBinding? binding;
+    public HotkeyBinding Binding
+    {
+        get => binding ??= new HotkeyBinding((Keys)((int)Keys.F1 + Key - 1)) { Control = false, Alt = false };
+        set => binding = value;
+    }
+    public string?[] Colors { get; set; } = new string?[8];
+    public int OffsetX { get; set; }
+    public int OffsetY { get; set; }
+    public int Diameter { get; set; }
     public string Mode { get; set; } = "mouse";
     public Dictionary<string, string> Profiles { get; set; } = new();
     public string[] Labels { get; set; } = Defaults();
@@ -16,13 +26,22 @@ internal sealed class RadialSettings
         Profiles ??= new();
         if (Key is < 1 or > 12) Key = 4;
         if (Mode is not ("mouse" or "scroll" or "keys" or "focus")) Mode = "mouse";
+        if (!Binding.TryGetKeys(out var key) || key is Keys.Escape or Keys.ControlKey or Keys.Menu or Keys.ShiftKey or Keys.LWin or Keys.RWin || (int)key is < 1 or > 254)
+            Binding.Enabled = false;
+        Diameter = Diameter == 0 ? 0 : Math.Clamp(Diameter, 260, 1000);
+        OffsetX = Math.Clamp(OffsetX, -16000, 16000);
+        OffsetY = Math.Clamp(OffsetY, -16000, 16000);
+        var colors = new string?[8];
+        for (int i = 0; i < Math.Min(8, Colors?.Length ?? 0); i++)
+            if (Colors![i] is { Length: 7 } color && color[0] == '#' && color.Skip(1).All(Uri.IsHexDigit)) colors[i] = color;
+        Colors = colors;
         var labels = Defaults();
         for (int i = 0; i < Math.Min(8, Labels?.Length ?? 0); i++)
             if (Labels![i]?.Trim() is { Length: > 0 and <= 24 } name) labels[i] = name;
         Labels = labels;
     }
 
-    public RadialSettings Clone() => new() { Enabled = Enabled, Key = Key, Mode = Mode, Labels = [.. Labels], Profiles = new(Profiles) };
+    public RadialSettings Clone() => new() { Enabled = Enabled, Key = Key, Binding = Binding.Clone(), Colors = [.. Colors], Diameter = Diameter, OffsetX = OffsetX, OffsetY = OffsetY, Mode = Mode, Labels = [.. Labels], Profiles = new(Profiles) };
 }
 
 internal sealed class RadialWheel : Form
@@ -37,12 +56,14 @@ internal sealed class RadialWheel : Form
     private bool previewOnly;
     private string message = "";
     private long selectionId;
-    public Func<RadialSettings, string, Task<string>>? SaveMarker { get; set; }
+    public Func<RadialSettings, int, Task<string>>? SaveMarker { get; set; }
     private long deadline;
     private int selected = -1, scroll;
     private double dx, dy;
     private Point oldCursor;
-    private int Trigger => (int)Keys.F1 + settings.Key - 1;
+    private int Trigger => settings.Binding.TryGetKeys(out var key) ? (int)key : 0;
+    private bool ModifiersMatch() => Down(17) == settings.Binding.Control && Down(18) == settings.Binding.Alt
+        && Down(16) == settings.Binding.Shift && (Down(91) || Down(92)) == settings.Binding.Win;
     // WinForms queries CreateParams before the derived constructor runs.
     private bool FocusMode => settings?.Mode == "focus";
     protected override bool ShowWithoutActivation => !FocusMode;
@@ -85,32 +106,32 @@ internal sealed class RadialWheel : Form
 
     public void Preview(IntPtr editor)
     {
-        if (foreground() == editor) Open(editor, true);
+        if (settings.Binding.Enabled && foreground() == editor) Open(editor, true);
     }
 
     private bool Down(int key) => downKey(key);
     private void TickWheel()
     {
-        var down = Down(Trigger);
+        var down = settings.Binding.Enabled && Down(Trigger);
         var pressed = down && !held;
         held = down;
         if (notice && pressed && settings.Enabled) Finish(false);
         if (target == IntPtr.Zero)
         {
-            if (pressed && !Down(17) && !Down(18) && !Down(16) && !Down(91) && !Down(92)
+            if (pressed && ModifiersMatch()
                 && gameWindow() is { } game && game.Handle == foreground())
                 Open(game.Handle, false);
             return;
         }
         if (foreground() != (FocusMode && !notice ? Handle : target)
-            || Down(27) || Down(18) || Environment.TickCount64 >= deadline
+            || Down(27) || (Down(18) && !settings.Binding.Alt) || Environment.TickCount64 >= deadline
             || !IsWindowVisible(target) || IsIconic(target))
         {
             Finish(false);
             return;
         }
         if (notice) return;
-        if (down) waiting = false;
+        if (down && ModifiersMatch()) waiting = false;
         if (FocusMode)
         {
             var point = Cursor.Position;
@@ -119,8 +140,8 @@ internal sealed class RadialWheel : Form
         else if (settings.Mode == "keys")
         {
             for (int i = 0; i < 8; i++)
-                if (Down(49 + i) || Down(97 + i)) SelectSector(i);
-            if (Down(48) || Down(96)) SelectSector(-1);
+                if ((Trigger != 49+i && Down(49 + i)) || (Trigger != 97+i && Down(97 + i))) SelectSector(i);
+            if ((Trigger != 48 && Down(48)) || (Trigger != 96 && Down(96))) SelectSector(-1);
         }
         if (!down && !waiting) Finish(true);
     }
@@ -130,6 +151,7 @@ internal sealed class RadialWheel : Form
         if (target != IntPtr.Zero || GameWindowActivity.GetVisibleWindowState(ownerWindow) is not { } window) return;
         var bounds = window.ClientBounds;
         var size = Math.Min(540, Math.Min(Math.Min(bounds.Width, bounds.Height), Math.Max(380, bounds.Height * 2 / 5)));
+        if (!preview && settings.Diameter > 0) size = Math.Min(settings.Diameter, Math.Min(bounds.Width, bounds.Height));
         if (size < 200) return;
         target = ownerWindow;
         previewOnly = preview;
@@ -140,7 +162,9 @@ internal sealed class RadialWheel : Form
         selected = -1;
         scroll = 0;
         dx = dy = 0;
-        Bounds = new Rectangle(bounds.Left + (bounds.Width-size)/2, bounds.Top + (bounds.Height-size)/2, size, size);
+        Bounds = new Rectangle(
+            bounds.Left + Math.Clamp((bounds.Width-size)/2 + (preview ? 0 : settings.OffsetX), 0, bounds.Width-size),
+            bounds.Top + Math.Clamp((bounds.Height-size)/2 + (preview ? 0 : settings.OffsetY), 0, bounds.Height-size), size, size);
         oldCursor = Cursor.Position;
         timer.Start();
         try
@@ -192,7 +216,7 @@ internal sealed class RadialWheel : Form
             message = previewOnly ? "Предпросмотр • без отправки" : "Отправляю на DayZ-Map.ru…";
             deadline = Environment.TickCount64 + (previewOnly ? 1250 : 12000);
             Draw();
-            if (!previewOnly) _ = DeliverAsync(selectionId, settings.Labels[selected]);
+            if (!previewOnly) _ = DeliverAsync(selectionId, selected);
             return;
         }
         target = IntPtr.Zero;
@@ -200,12 +224,12 @@ internal sealed class RadialWheel : Form
         timer.Enabled = settings.Enabled;
     }
 
-    private async Task DeliverAsync(long id, string label)
+    private async Task DeliverAsync(long id, int index)
     {
         string result;
         try
         {
-            result = SaveMarker == null ? "Отправка недоступна" : await SaveMarker(settings, label);
+            result = SaveMarker == null ? "Отправка недоступна" : await SaveMarker(settings, index);
         }
         catch (DayZCompanionException ex) { result = ex.Message; }
         catch (Exception ex)

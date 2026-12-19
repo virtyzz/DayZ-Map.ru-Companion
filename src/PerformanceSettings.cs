@@ -6,6 +6,7 @@ internal sealed class PerformanceSettings
     public bool ShowOverlay { get; set; } = true;
     public bool ShowOnlyInGame { get; set; } = true;
     public int QueryPort { get; set; } // 0 = automatic
+    [System.Text.Json.Serialization.JsonIgnore]
     public bool EditingEnabled { get; set; }
     public string? MonitorDeviceName { get; set; }
     public int Left { get; set; } = 16;
@@ -91,4 +92,4 @@ internal sealed record PerformanceSnapshot(
     double? FrameTime = null, double? OnePercentLow = null, double? Jitter = null, double?[]? FrameTimeHistory = null,
     string HelperStatus = "", bool HelperCanStart = false, bool HelperStarting = false,
     string MapName = "", DateTimeOffset? MapMeasuredAt = null, string ServerName = "", Guid? ConnectionId = null,
-    DateTimeOffset? ConnectionMeasuredAt = null);
+    DateTimeOffset? ConnectionMeasuredAt = null, int? Players = null, int? Capacity = null);

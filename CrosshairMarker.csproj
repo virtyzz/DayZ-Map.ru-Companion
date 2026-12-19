@@ -21,6 +21,9 @@
     <EmbeddedResource Include="assets\dayz-map-companion.ico" LogicalName="DayZMapCompanion.MainIcon" />
     <EmbeddedResource Include="assets\dayz-map-companion-tray.ico" LogicalName="DayZMapCompanion.TrayIcon" />
     <EmbeddedResource Include="assets\player-position-selection-example.png" LogicalName="DayZMapCompanion.PlayerPositionSelectionExample" />
+    <EmbeddedResource Include="assets\wheel-icons.png" LogicalName="WheelIcons.png" />
+    <EmbeddedResource Include="assets\editor.js" LogicalName="Editor.js" />
+    <EmbeddedResource Include="assets\editor.css" LogicalName="Editor.css" />
     <EmbeddedResource Include="assets\session-map-view.js" LogicalName="DayZMapCompanion.SessionMapView" />
     <EmbeddedResource Include="assets\battle-pass-defaults.json" LogicalName="DayZMapCompanion.BattlePassDefaults" />
     <Content Include="assets\marker-icons.svg" CopyToOutputDirectory="PreserveNewest" />

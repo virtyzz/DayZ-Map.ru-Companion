@@ -212,6 +212,18 @@ internal sealed class DayZMarkersService
         return path;
     }
 
+    internal void Restore(string backup, Action check)
+    {
+        lock (WriteSync)
+        {
+            var path = RequireMarkersFile();
+            if (!GetBackups().Any(file => file.Path == backup)) throw new InvalidDataException("Копия недоступна.");
+            var blocks = ReadBlocks(backup);
+            check();
+            BackupAndWrite(path, blocks);
+        }
+    }
+
     private string BackupAndWrite(string path, List<JsonElement> blocks)
     {
         var backup = CreateBackupPath(path);

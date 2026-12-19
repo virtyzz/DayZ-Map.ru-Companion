@@ -217,6 +217,7 @@ internal sealed class BattlePassSettings
     public bool CardLayoutMigrationApplied { get; set; }
     public bool SaveDebugScreenshot { get; set; }
     public bool ShowTaskDescriptions { get; set; } = true;
+    [System.Text.Json.Serialization.JsonIgnore]
     public bool OverlayEditingEnabled { get; set; }
     public double TitleX { get; set; } = LegacyTitleX;
     public double TitleWidth { get; set; } = LegacyTitleWidth;
@@ -297,15 +298,6 @@ internal sealed class BattlePassSettings
             ProgressX != LegacyProgressX || FirstRowY != LegacyFirstRowY ||
             Math.Abs(RowStep - LegacyRowStep) > 1e-9;
         return hasLegacyCalibration ? BattlePassOcrLayout.FromLegacy(this) : BattlePassDefaults.CreateSharedLayout();
-    }
-
-    public void ResetOverlayBounds()
-    {
-        Left = 24;
-        Top = 160;
-        Width = 360;
-        Height = 470;
-        OverlayCollapsed = false;
     }
 
     public BattlePassSettings Clone()

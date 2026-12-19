@@ -67,7 +67,7 @@ internal sealed class PerformanceMonitor : IDisposable
         failures = 0;
         pingStatistics.Clear();
         nextPing = DateTime.MinValue;
-        Snapshot = Snapshot with { Ping = null, Jitter = null, Server = "", ServerName = "", Adapter = "", Query = "", MapName = "", MapMeasuredAt = null, ConnectionId = null, ConnectionMeasuredAt = null, PingStatus = "Ожидание подключения" };
+        Snapshot = Snapshot with { Ping = null, Jitter = null, Server = "", Players = null, Capacity = null, ServerName = "", Adapter = "", Query = "", MapName = "", MapMeasuredAt = null, ConnectionId = null, ConnectionMeasuredAt = null, PingStatus = "Ожидание подключения" };
     }
 
     private void Tick()
@@ -197,7 +197,7 @@ internal sealed class PerformanceMonitor : IDisposable
             if (ping is null) pingStatistics.Clear();
             Snapshot = Snapshot with { Ping = ping,
                 Jitter = ping is { } sample ? pingStatistics.Add(measuredAt, sample) : null,
-                Query = query!.ToString(), ServerName = result.Name, MapName = result.MapName, MapMeasuredAt = measuredAt,
+                Query = query!.ToString(), Players = result.Players, Capacity = result.Capacity, ServerName = result.Name, MapName = result.MapName, MapMeasuredAt = measuredAt,
                 PingStatus = result.Name + " · A2S_INFO · каждую секунду" };
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -208,7 +208,7 @@ internal sealed class PerformanceMonitor : IDisposable
                 CloseQueryClient();
                 failures++;
                 pingStatistics.Clear();
-                Snapshot = Snapshot with { Ping = null, Jitter = null, ServerName = "", MapName = "", MapMeasuredAt = null, PingStatus = query is null ? ex.Message : "Нет ответа от query-порта" };
+                Snapshot = Snapshot with { Ping = null, Jitter = null, Players = null, Capacity = null, ServerName = "", MapName = "", MapMeasuredAt = null, PingStatus = query is null ? ex.Message : "Нет ответа от query-порта" };
                 if (query is null)
                 {
                     // Do not repeat discovery on every update when the port is unavailable.

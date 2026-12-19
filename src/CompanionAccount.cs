@@ -44,6 +44,8 @@ internal sealed class CompanionAccount : IDisposable
     private CompanionDestinations? destinations;
     private string? connectionError;
     private long destinationsRequest;
+    private DateTimeOffset? lastSync;
+    public DateTimeOffset? LastSync { get { lock (stateLock) return lastSync; } }
     public event Action? Changed;
 
     public CompanionAccount()
@@ -129,6 +131,7 @@ internal sealed class CompanionAccount : IDisposable
             }
             finally { CryptographicOperations.ZeroMemory(data); }
             session = next;
+            lastSync = null;
             destinations = null;
             connectionError = null;
         }
@@ -154,6 +157,7 @@ internal sealed class CompanionAccount : IDisposable
         lock (stateLock)
         {
             if (!ReferenceEquals(session, owner) || request != destinationsRequest) return;
+            if (next is not null) lastSync = DateTimeOffset.Now;
             if (destinations is not null && next is not null && destinations.User == next.User &&
                 destinations.Maps.SequenceEqual(next.Maps) && destinations.Profiles.SequenceEqual(next.Profiles))
                 next = destinations;

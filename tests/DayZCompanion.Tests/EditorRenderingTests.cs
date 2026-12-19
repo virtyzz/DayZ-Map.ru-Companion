@@ -36,6 +36,12 @@ internal static class EditorRenderingTests
                                || await core.ExecuteScriptAsync("document.querySelector('.integrated-frame #editor')?.dataset.page") != "\"general\"")
                             await Task.Delay(100, timeout.Token);
 
+                        foreach (var (page, selector) in new[] { ("performance-settings", "#overlay img"), ("profiles", "[data-profile-select] img") })
+                        {
+                            await web.CoreWebView2.ExecuteScriptAsync($"window.DayZMapCompanion.openTab('{page}')");
+                            while (await web.CoreWebView2.ExecuteScriptAsync($"document.querySelector('{selector}')?.naturalWidth > 0") != "true")
+                                await Task.Delay(50, timeout.Token);
+                        }
                         foreach (var screen in Screen.AllScreens)
                         {
                             var work = screen.WorkingArea;
@@ -121,7 +127,7 @@ internal static class EditorRenderingTests
                         settings.PlayerPositionTracking.MapId = connected ? "cherno" : "";
                         var payload = new
                         {
-                            config, wheelDefaults = RadialSettings.Defaults(), openTab = connected ? "player-position" : null,
+                            config, version = "0.10.0", defaults = CrosshairProfile.Default(), wheelDefaults = RadialSettings.Defaults(), openTab = connected ? "player-position" : null,
                             dayZ = new { settings, status = new DayZCompanionStatus("Fixture", null, null, false, null, [], "", false, "", []) },
                             performance = new PerformanceSnapshot(), performanceDefaults = new PerformanceSettings(),
                             battlePass = new { settings = battlePassSettings, snapshot = new BattlePassSnapshot(), manualTasks = Array.Empty<object>() },
@@ -131,15 +137,49 @@ internal static class EditorRenderingTests
                                 new { Id = "second", X = 3150, Z = 4700, Status = "Recognized", CapturedAt = DateTimeOffset.UtcNow, RawText = "Второй снимок", preview = testPreview }
                             } : [], destination = connected ? destination : null },
                             playerPosition = new { settings = settings.PlayerPositionTracking, destination = connected ? destination : null },
-                            monitors = new[] { new { DeviceName = "fixture", DisplayName = "Fixture monitor", Primary = true } },
+                            monitors = new[] { new { DeviceName = "fixture", DisplayName = "Fixture monitor", Primary = true, Bounds = new { Width=1920, Height=1080 } } },
                             preview = ""
                         };
                         var script = "(() => { try { window.DayZMapCompanion.receiveState(" + JsonSerializer.Serialize(payload, jsonOptions) + ");" + """
                             if (document.getElementById("editor").dataset.page !== (state.openTab || "overview"))
                                 throw new Error("Incorrect initial editor tab");
                             expandedSettings.clear();
-                            const tabs = navigation.flatMap(item => item.tab ? [item.tab[0]] : item.tabs.map(tab => tab[0]));
+                            const navTabs = navigation.flatMap(item => item.tab ? [item.tab[0]] : item.tabs.map(tab => tab[0]));
+                            if(navTabs.includes("image") || navigation.find(item=>item.id==="application").tabs.length!==4)
+                                throw new Error("Redundant settings navigation");
+                            const tabs = Object.keys(pageNames);
+                            window.DayZMapCompanion.openTab("image");
+                            if(activeTab!=="crosshair" || !document.querySelector('[data-settings-disclosure="crosshair-image"][open] #drop'))
+                                throw new Error("Image deep link lost");
+                            for(const [tab,piece] of Object.entries({crosshair:"aim",wheel:"wheel",performance:"fps",tasks:"tasks"})){
+                                window.DayZMapCompanion.openTab(tab);
+                                if(!document.querySelector('.section-tools [data-ui="arrange:'+piece+'"] svg'))
+                                    throw new Error("Missing layout action on "+tab);
+                            }
+                            for(const [main,settings] of sectionLinks){
+                                window.DayZMapCompanion.openTab(main);
+                                document.querySelector('.section-tools [data-tab="'+settings+'"]').click();
+                                if(activeTab!==settings||document.querySelector('#nav [aria-current]')?.dataset.tab!==main)
+                                    throw new Error("Settings lost parent "+settings);
+                                document.querySelector('.section-tools [data-tab="'+main+'"]').click();
+                                if(activeTab!==main)throw new Error("Settings back failed "+main);
+                            }
                             const result = [];
+                            actions.search();
+                            const input = document.querySelector("dialog input");
+                            input.value = 'прозрачность точки';
+                            input.dispatchEvent(new Event('input'));
+                            document.querySelector("dialog section button").click();
+                            if (activeTab !== "crosshair" || !document.querySelector('[data-settings-disclosure="crosshair-dot"]').open)
+                                throw new Error("Search did not reveal the slider");
+                            const oldLength = profile().Length;
+                            updateProfile(p=>p.Length=57);
+                            actions.undo();
+                            if (profile().Length!==oldLength) throw new Error("Undo failed");
+                            actions.redo();
+                            if (profile().Length!==57) throw new Error("Redo failed");
+                            actions.undo();
+                            expandedSettings.clear();
                             for (const tab of tabs) {
                                 window.DayZMapCompanion.openTab(tab);
                                 const editor = document.getElementById('editor');
@@ -152,12 +192,16 @@ internal static class EditorRenderingTests
                             window.DayZMapCompanion.openTab('treasures');
                             document.querySelector('[data-keys="treasures"]').click();
                             if (activeTab !== 'hotkeys' || !document.querySelector('[data-settings-disclosure="keys-treasures"]').open
-                                || document.querySelectorAll('[data-hotkey]').length !== 11
-                                || document.querySelector('[data-wheel-key]').options.length !== 12)
+                                || document.querySelectorAll('[data-hotkey]').length !== 12
+                                || !document.querySelector('[data-hotkey="Wheel"]'))
                                 throw new Error('Hotkey navigation or action inventory failed');
+                            document.querySelector('[data-hotkey="Wheel"]').click();
+                            document.dispatchEvent(new KeyboardEvent('keydown',{key:'ч',code:'KeyX',shiftKey:true}));
+                            if(displayHotkey(state.config.Wheel.Binding)!=="Shift+X")throw new Error("Wheel chord");
+                            document.querySelector('[data-hotkey-default="Wheel"]').click();
                             const capture = () => document.querySelector('[data-hotkey="CaptureTreasure"]');
                             capture().click();
-                            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'F' + state.config.Wheel.Key }));
+                            document.dispatchEvent(new KeyboardEvent('keydown', { key: state.config.Wheel.Binding.Key }));
                             if (!capture().closest('.key-row').querySelector('.hotkey-warning'))
                                 throw new Error('Wheel conflict missing');
                             document.querySelector('[data-hotkey-clear="CaptureTreasure"]').click();
@@ -169,26 +213,66 @@ internal static class EditorRenderingTests
                             window.DayZMapCompanion.openTab('dayz');
                             const markerGroup = document.querySelector('#nav [data-tab="dayz"]').closest('.nav-group');
                             markerGroup.querySelector('[data-tab="wheel"]').click();
-                            if (document.querySelectorAll('[data-wheel-slot]').length !== 8 ||
+                            if (document.querySelector('[data-wheel-slot]') || !document.querySelector('.wheel-grid [data-wheel-reset]') ||
                                 document.querySelector('[data-wheel-mode]').options.length !== 4)
                                 throw new Error('Missing wheel controls');
+                            if (document.querySelectorAll('[data-slice]').length !== 8) throw new Error('Missing interactive dial');
+                            for (const slice of document.querySelectorAll('[data-slice]')) {
+                                const current = document.querySelector('[data-slice="'+slice.dataset.slice+'"]');
+                                current.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+                                const border = document.querySelector('.dial .sector-border');
+                                const selected = document.querySelector('.dial .selected');
+                                if (selected.dataset.slice !== slice.dataset.slice || selected.getAttribute("d") !== border.getAttribute("d")
+                                    || getComputedStyle(selected).outlineStyle !== 'none' || getComputedStyle(border).pointerEvents !== 'none'
+                                    || !(document.querySelector('[data-slice="7"]').compareDocumentPosition(border) & Node.DOCUMENT_POSITION_FOLLOWING))
+                                    throw new Error("Invalid wheel highlight for sector "+slice.dataset.slice);
+                            }
+                            document.querySelector('[data-slice="3"]').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+                            const slot = document.querySelector('#wheel-name');
+                            slot.click();
+                            const menu = document.getElementById("wheel-labels");
+                            const r = menu.getBoundingClientRect(), field = slot.getBoundingClientRect();
+                            if (!r.width || Math.abs(r.left-field.left)>1 || Math.abs(r.width-field.width)>1)
+                                throw new Error("Sector menu alignment");
+                            const option = menu.children[1];
+                            if (menu.querySelectorAll("use").length !== menu.children.length ||
+                                option.querySelector("use").getAttribute("href") !== "#triangle" ||
+                                [...menu.querySelectorAll("use")].some(use=>!document.getElementById(use.getAttribute("href").slice(1))))
+                                throw new Error("Missing wheel icons");
+                            option.querySelector("svg").dispatchEvent(new MouseEvent("click",{bubbles:true}));
+                            if (!menu.hidden || state.config.Wheel.Labels[3] !== option.textContent)
+                                throw new Error("Sector option not applied");
+                            slot.value = 'Новая база';
+                            slot.dispatchEvent(new Event('change'));
+                            if (state.config.Wheel.Labels[3] !== slot.value) throw new Error('Wheel editor failed');
                             const changeWheel = (query, value) => {
                                 const control = document.querySelector(query);
                                 control.value = value;
                                 control.dispatchEvent(new Event('change'));
                             };
+                            changeWheel('#wheel-color','#3355ff');
+                            if(state.config.Wheel.Colors[3] !== '#3355ff'||document.querySelectorAll('.dial-icon').length!==8)
+                                throw new Error('Wheel color');
                             changeWheel('[data-wheel-mode]', 'keys');
                             if (state.treasures.destination) {
                                 changeWheel('[data-wheel-profile]', 'profile');
                                 if (state.config.Wheel.Profiles[state.treasures.destination.SessionId + ':cherno'] !== 'profile')
                                     throw new Error('Wheel destination lost');
                             }
-                            changeWheel('[data-wheel-slot="2"]', 'Вода');
+                            document.querySelector('[data-slice="2"]').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+                            changeWheel('#wheel-name', 'Вода');
                             if (state.config.Wheel.Labels[2] !== 'Вода') throw new Error('Sector edit lost');
                             document.querySelector('[data-wheel-reset]').click();
                             if (state.config.Wheel.Mode !== 'keys' || state.config.Wheel.Labels.join() !== state.wheelDefaults.join())
                                 throw new Error('Wheel reset failed');
+                            document.querySelector('[data-ui="undo"] svg').dispatchEvent(new MouseEvent("click",{bubbles:true}));
+                            if (state.config.Wheel.Labels[2] !== 'Вода') throw new Error('Wheel undo failed');
+                            document.querySelector('[data-ui="redo"]').click();
+                            if (state.config.Wheel.Labels.join() !== state.wheelDefaults.join()) throw new Error('Wheel redo failed');
                             window.DayZMapCompanion.openTab('task-settings');
+                            if (document.querySelector('[data-bp-check="OverlayEditingEnabled"],[data-bp-number="Width"],[data-bp-number="Height"],[data-command="resetBattlePassOverlayBounds"]')
+                                || !document.querySelector('[data-settings-disclosure="tasks-scan-layout"] #zones') || !document.querySelector('#bpPreview')?.style.width)
+                                throw new Error('Task layout should use the shared editor');
                             const accentPicker = () => document.getElementById('bp-accent');
                             const accentHex = () => document.getElementById('bp-hex');
                             accentPicker().value = '#bd72ff';
@@ -238,6 +322,14 @@ internal static class EditorRenderingTests
                             if (!seasonalPagePanel().textContent.includes('Заданий на странице · 2') ||
                                 !seasonalPagePanel().querySelector('[data-command="calibrateBattlePassZones:Seasonal:2"]'))
                                 throw new Error('The second seasonal page did not offer its two-task layout');
+                            const originalConfirm = window.confirm;
+                            window.confirm = () => false;
+                            let blocked = seasonalPagePanel().querySelector('[data-bp-page-sharing]');
+                            blocked.value = 'section';
+                            blocked.dispatchEvent(new Event('change'));
+                            if (!seasonalPagePanel().textContent.includes('Заданий на странице · 2'))
+                                throw new Error('Cancel did not preserve the page override');
+                            window.confirm = () => true;
                             let pageMode = seasonalPagePanel().querySelector('[data-bp-page-sharing]');
                             pageMode.value = 'section';
                             pageMode.dispatchEvent(new Event('change'));
@@ -250,6 +342,7 @@ internal static class EditorRenderingTests
                             if (!seasonalPagePanel().textContent.includes('Заданий на странице · 2'))
                                 throw new Error('Switching back lost the separate page layout');
                             document.querySelector('[data-bp-share-all]').click();
+                            window.confirm = originalConfirm;
                             if (battlePassPageCount('Daily') !== 3 || battlePassPageCount('Weekly') !== 3 || battlePassPageCount('Seasonal') !== 3)
                                 throw new Error('Shared settings were not applied to all three tabs');
                             if (!seasonalPagePanel().textContent.includes('Заданий на странице · 5'))
@@ -262,6 +355,9 @@ internal static class EditorRenderingTests
                             const map = document.querySelector('[data-session-map]');
                             if (map?.dataset.map !== 'cherno' || map.getBoundingClientRect().width < 250)
                                 throw new Error('The overview did not reserve space for the embedded map');
+                            if (document.querySelector('#services,#health,#saved,.outdated,.session .pill')
+                                || /ожидани|запустите|загрузка карты|после подключения/i.test(document.querySelector(".session").innerText))
+                                throw new Error("Overview should show values without state summaries");
                             const visibility = document.querySelector('.session-visibility');
                             if (!visibility.lastElementChild.matches('svg.icon') || visibility.lastElementChild.textContent.trim())
                                 throw new Error('The position visibility chevron must be an icon');
@@ -295,9 +391,24 @@ internal static class EditorRenderingTests
                             document.querySelector('.section-tools [data-tab="performance-settings"]').click();
                             if (activeTab !== 'performance-settings' || document.querySelector('[data-performance-check="ShowOverlay"]'))
                                 throw new Error('Monitoring settings navigation failed');
-                            if (document.querySelector('[data-settings-disclosure="performance-overlay"]').open
+                            if (document.querySelector('[data-settings-disclosure="performance-overlay"]') || document.querySelector('[data-settings-disclosure="overlay-metrics"]').open
                                 || document.querySelector('[data-settings-disclosure="performance-connection"]').open)
                                 throw new Error('Advanced performance settings should start collapsed');
+                            if (document.querySelector('[data-performance-check="EditingEnabled"],[data-settings-disclosure="overlay-placement"]')
+                                || !document.querySelector('[data-command="fitPerformanceOverlay"]') || !document.querySelector('[data-settings-disclosure="overlay-style"] [data-threshold-controls]'))
+                                throw new Error('Monitoring layout should use the shared editor');
+                            const thresholds=()=>document.querySelector('[data-performance-check="ColorByThresholds"]');
+                            for(let toggle=0;toggle<2;toggle++){
+                                thresholds().click();
+                                if(document.querySelector('[data-threshold-controls]').hidden===thresholds().checked ||
+                                   document.querySelector('#thresholds').hidden===thresholds().checked)
+                                    throw new Error('Threshold visibility failed');
+                            }
+                            const placement = {Left:75,Top:45,Width:403,Height:76,MonitorDeviceName:"fixture"};
+                            Object.assign(state.dayZ.settings.Performance,placement);
+                            document.querySelector('[data-performance-reset]').click();
+                            if (Object.entries(placement).some(([k,v])=>state.dayZ.settings.Performance[k]!==v))
+                                throw new Error('Resetting monitoring style changed layout');
                             const connectionSettings = document.querySelector('[data-settings-disclosure="performance-connection"]');
                             connectionSettings.open = true;
                             connectionSettings.dispatchEvent(new Event('toggle'));
@@ -323,15 +434,22 @@ internal static class EditorRenderingTests
                             if (document.querySelector('[data-select="CrosshairShape"]').value !== '6'
                                 || document.querySelector('[data-select="DotShape"]').value !== '2')
                                 throw new Error('Saved shape names do not match their settings controls');
+                            for (const tab of ['monitor','task-settings','performance-settings']) {
+                                window.DayZMapCompanion.openTab(tab);
+                                if (document.querySelector('[data-general-check="ShowOnlyInGame"], [data-bp-check="ShowOnlyInGame"], [data-performance-check="ShowOnlyInGame"]'))
+                                    throw new Error('Duplicate DayZ visibility setting: ' + tab);
+                            }
                             for (const [tab, selector, readValue] of [
-                                ['monitor', '[data-general-check="ShowOnlyInGame"]', () => state.config.ShowOnlyInGame],
-                                ['task-settings', '[data-bp-check="ShowOnlyInGame"]', () => state.battlePass.settings.ShowOnlyInGame],
-                                ['performance-settings', '[data-performance-check="ShowOnlyInGame"]', () => state.dayZ.settings.Performance.ShowOnlyInGame]
+                                ['crosshair', '[data-general-check="ShowOnlyInGame"]', () => state.config.ShowOnlyInGame],
+                                ['tasks', '[data-bp-check="ShowOnlyInGame"]', () => state.battlePass.settings.ShowOnlyInGame],
+                                ['performance', '[data-performance-check="ShowOnlyInGame"]', () => state.dayZ.settings.Performance.ShowOnlyInGame]
                             ]) {
                                 window.DayZMapCompanion.openTab(tab);
                                 const checkbox = document.querySelector(selector);
                                 if (checkbox?.closest('label')?.textContent.trim() !== 'Показывать только в DayZ')
                                     throw new Error('Missing DayZ visibility setting: ' + tab);
+                                if (!checkbox.closest('label').previousElementSibling?.querySelector('[data-crosshair-overlay],[data-performance-check="ShowOverlay"],[data-bp-check="OverlayVisible"]'))
+                                    throw new Error('DayZ control must follow its overlay switch: ' + tab);
                                 const expected = !checkbox.checked;
                                 checkbox.click();
                                 if (readValue() !== expected || document.querySelector(selector).checked !== expected)
@@ -340,13 +458,15 @@ internal static class EditorRenderingTests
                             window.DayZMapCompanion.openTab('position-settings');
                             if (document.querySelector('[data-settings-disclosure="position-display"]').open
                                 || document.querySelector('[data-settings-disclosure="position-diagnostics"]').open
-                                || document.querySelector('[data-command="selectPlayerPositionRegion"]').closest('details'))
-                                throw new Error('Position settings did not prioritize capture setup');
+                                || !document.querySelector('[data-settings-disclosure="position-diagnostics"] [data-command="selectPlayerPositionRegion"]'))
+                                throw new Error('GPS controls outside advanced settings');
                             if (document.querySelector('[data-position-map], [data-position-auto-map], [data-position-label], [data-position-label-content]'))
                                 throw new Error('Removed position settings are still present');
                             window.DayZMapCompanion.openTab('player-position');
                             state.openTab = null;
                             const lastPosition = document.querySelector('[data-player-position-last]');
+                            if (document.querySelector('#health,#saved') || document.querySelectorAll('[data-age]').length !== 1)
+                                throw new Error("Redundant tracking status");
                             const lastTracking = { ...state.playerPosition.settings, LastX: 4150, LastY: 12, LastZ: 6110 };
                             window.DayZMapCompanion.receiveState({ ...state, dayZ: {
                                 ...state.dayZ, settings: { ...state.dayZ.settings, PlayerPositionTracking: lastTracking }
@@ -374,6 +494,188 @@ internal static class EditorRenderingTests
                         if (tabs != 20) throw new Exception($"Expected 20 tabs, rendered {tabs}");
                         Console.WriteLine($"  Rendered {tabs} editor tabs, map connected: {connected}");
                     }
+                    await web.CoreWebView2.ExecuteScriptAsync("window.DayZMapCompanion.openTab('wheel')");
+                    // Regenerate the native alpha strip from the map SVG when the sprite changes.
+                    if (Environment.GetEnvironmentVariable("COMPANION_BUILD_ICONS") == "1")
+                    {
+                        await web.CoreWebView2.ExecuteScriptAsync("""
+                            (async()=>{
+                                const canvas=document.createElement("canvas");
+                                canvas.width=64*treasureMarkerTypes.length;canvas.height=64;
+                                const ctx=canvas.getContext("2d");
+                                for(const [i,m] of treasureMarkerTypes.entries()){
+                                    const svg=`<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="white" color="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${document.getElementById(m.id).innerHTML}</svg>`;
+                                    const img=new Image();
+                                    img.src="data:image/svg+xml;charset=utf-8,"+encodeURIComponent(svg);
+                                    await img.decode();ctx.drawImage(img,i*64,0);
+                                }
+                                window.iconPng=canvas.toDataURL().split(",")[1];
+                            })();
+                            """);
+                        for (var n=0;n<100 && await web.CoreWebView2.ExecuteScriptAsync("!!window.iconPng")!="true";n++) await Task.Delay(30);
+                        var png = await web.CoreWebView2.ExecuteScriptAsync("window.iconPng");
+                        File.WriteAllBytes("assets/wheel-icons.png", Convert.FromBase64String(JsonSerializer.Deserialize<string>(png)!));
+                    }
+                    var point = await web.CoreWebView2.ExecuteScriptAsync("""
+                        (() => {
+                            const top = document.querySelector('[data-slice="0"]');
+                            top.scrollIntoView({block:'center'});
+                            const r = top.getBoundingClientRect();
+                            return {x:r.left+r.width/2,y:r.top+r.height/2};
+                        })()
+                        """);
+                    using var coords = JsonDocument.Parse(point);
+                    Task DispatchMouse(string type) => web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent",
+                        JsonSerializer.Serialize(new { type, x=coords.RootElement.GetProperty("x"), y=coords.RootElement.GetProperty("y"),
+                            button="left", buttons=type=="mousePressed" ? 1 : 0, clickCount=1 }));
+                    await DispatchMouse("mousePressed");
+                    var held = await web.CoreWebView2.ExecuteScriptAsync("""
+                        (() => {
+                            const top = document.querySelector('[data-slice="0"]');
+                            return top.matches(':active') && getComputedStyle(top).outlineStyle === 'none';
+                        })()
+                        """);
+                    await DispatchMouse("mouseReleased");
+                    if (held != "true" || await web.CoreWebView2.ExecuteScriptAsync("sector") != "0")
+                        throw new Exception("Mouse press outline or sector selection failed");
+                    var layoutOk = await web.CoreWebView2.ExecuteScriptAsync("""
+                        (()=>{
+                          window.DayZMapCompanion.openTab('general');
+                          document.querySelector('[data-ui="layout"]').click();
+                          const modal=document.querySelector('.hud-layout');
+                          if(!modal.open||modal.querySelectorAll('[data-piece]').length!==4)return false;
+                          const board=modal.querySelector(".hud-board");
+                          board.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowRight",bubbles:true}));
+                          if(modal.querySelector('[data-prop=x]').value!=="1")return false;
+                          modal.querySelector('[data-show=wheel]').click();
+                          if(!modal.querySelector('[data-piece=wheel]').hidden)return false;
+                          for(const id of ["aim","wheel","fps","tasks"]){
+                            modal.querySelector('[data-part="'+id+'"]').click();
+                            const input=modal.querySelector('[data-prop=x]');
+                            input.value=75;input.dispatchEvent(new Event('change',{bubbles:true}));
+                          }
+                          modal.querySelector('[data-apply]').click();
+                          return state.config.AimOffsetX===75&&state.config.Wheel.OffsetX===75&&
+                            state.dayZ.settings.Performance.Left===75&&state.battlePass.settings.Left===75;
+                        })()
+                        """);
+                    if(layoutOk!="true") throw new Exception("Unified overlay layout failed");
+                    await web.CoreWebView2.ExecuteScriptAsync("actions.layout()");
+                    await Task.Delay(100);
+                    async Task DragLayout(string selector, double dx, double dy)
+                    {
+                        var rect = await web.CoreWebView2.ExecuteScriptAsync($"document.querySelector('{selector}').getBoundingClientRect().toJSON()");
+                        using var data = JsonDocument.Parse(rect);
+                        var box = data.RootElement;
+                        var x = box.GetProperty("left").GetDouble() + box.GetProperty("width").GetDouble()/2;
+                        var y = box.GetProperty("top").GetDouble() + box.GetProperty("height").GetDouble()/2;
+                        Task Mouse(string type) => web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent",
+                            JsonSerializer.Serialize(new {type,x,y,button="left",buttons=type=="mouseReleased"?0:1,clickCount=1}));
+                        await Mouse("mousePressed");
+                        x+=dx; y+=dy;
+                        await Mouse("mouseMoved");
+                        await Mouse("mouseReleased");
+                    }
+                    await DragLayout("[data-piece=tasks]",80,15);
+                    await DragLayout("[data-piece=tasks] i",30,20);
+                    var dragged = await web.CoreWebView2.ExecuteScriptAsync("""
+                        (()=>{
+                            const modal=document.querySelector(".hud-layout[open]");
+                            const moved=Number(modal.querySelector("[data-prop=x]").value)>120 &&
+                              Number(modal.querySelector("[data-prop=w]").value)>state.battlePass.settings.Width;
+                            modal.querySelector("[data-cancel]").click();
+                            return moved && state.battlePass.settings.Left===75;
+                        })()
+                        """);
+                    if(dragged!="true") throw new Exception("Overlay drag, resize or cancellation failed");
+                    await web.CoreWebView2.ExecuteScriptAsync("""
+                        actions.layout();
+                        document.querySelector('.hud-layout[open] [data-part=tasks]').click();
+                        for (const [k,v] of [['x',1920-state.battlePass.settings.Width],['y',0]]){
+                            const control=document.querySelector('.hud-layout[open] [data-prop='+k+']');
+                            control.value=v;control.dispatchEvent(new Event('change',{bubbles:true}));
+                        }
+                        """);
+                    await Task.Delay(100);
+                    await DragLayout(".hud-layout[open] [data-piece=tasks] [data-edge=se]",55,25);
+                    var anchored=await web.CoreWebView2.ExecuteScriptAsync("""
+                        (()=>{
+                          const modal=document.querySelector('.hud-layout[open]');
+                          const input=k=>Number(modal.querySelector('[data-prop='+k+']').value);
+                          const before=state.battlePass.settings;
+                          const ok=input('x')===1920-before.Width && input('w')===before.Width && input('h')>before.Height;
+                          modal.querySelector('[data-cancel]').click();
+                          return ok;
+                        })()
+                        """);
+                    if(anchored!="true") throw new Exception("Preview resized leftwards from right edge");
+                    var profilesFit = await web.CoreWebView2.ExecuteScriptAsync("""
+                        (() => {
+                            window.originalSession = [state.account, state.treasures.destination];
+                            state.account = {user:{DisplayName:"Survivor"}};
+                            state.treasures.destination = {
+                                Maps:[{Id:1,Name:"Chernarus"},{Id:2,Name:"Deer Isle"},{Id:3,Name:"Nasdara"}],
+                                Profiles:[{MapId:1,Name:"НГ",Writable:true},{MapId:1,Name:"Метки YourWorld PVE"},
+                                    {MapId:1,Name:"ДлинноеНазвание".repeat(5),Writable:true},{MapId:2,Name:"Тайники"}]
+                            };
+                            window.DayZMapCompanion.openTab("account");
+                            const form=document.querySelector("#new-cloud");
+                            if(!form.hidden)return false;
+                            document.querySelector(".cloud-add").click();
+                            if(form.hidden)return false;
+                            document.querySelector(".cloud-add").click();
+                            const rows = [...document.querySelectorAll(".cloud-profile")];
+                            return rows.length===4 && rows.every(row=>row.scrollWidth<=row.clientWidth &&
+                                Math.abs(row.lastElementChild.getBoundingClientRect().right-row.getBoundingClientRect().right)<1 &&
+                                row.lastElementChild.getBoundingClientRect().left>row.firstElementChild.getBoundingClientRect().right);
+                        })()
+                        """);
+                    if (profilesFit != "true") throw new Exception("Profile access layout failed");
+                    await web.CoreWebView2.ExecuteScriptAsync("window.mockSession=[state.account,state.treasures.destination]; [state.account,state.treasures.destination]=window.originalSession");
+                    if (Environment.GetEnvironmentVariable("COMPANION_UI_PREVIEW") is { } output)
+                    {
+                        Directory.CreateDirectory(output);
+                        using (var wheel = WheelRenderer.Render(440, config.Wheel, 1, false))
+                        using (var aim = CrosshairRenderer.RenderBitmap(new System.Drawing.Size(160,160), config.CurrentProfile))
+                        using (var fps = PerformanceOverlayRenderer.Render(new System.Drawing.Size(265,42), settings.Performance, new PerformanceSnapshot(Fps:124,Ping:42)))
+                        {
+                            static string Png(System.Drawing.Bitmap image)
+                            {
+                                using var buffer = new MemoryStream();
+                                image.Save(buffer,System.Drawing.Imaging.ImageFormat.Png);
+                                return "data:image/png;base64,"+Convert.ToBase64String(buffer.ToArray());
+                            }
+                            wheel.Save(Path.Combine(output,"game-wheel.png"), System.Drawing.Imaging.ImageFormat.Png);
+                            using var layoutWheel = WheelRenderer.Render(440,config.Wheel,-1,false,layout:true);
+                            await web.CoreWebView2.ExecuteScriptAsync("window.DayZMapCompanion.openTab('general');actions.layout();showLayoutPreview("+
+                                JsonSerializer.Serialize(new {wheel=Png(layoutWheel),aim=Png(aim),fps=Png(fps)})+");");
+                            await Task.Delay(150);
+                            using var picture = File.Create(Path.Combine(output, "layout.png"));
+                            await web.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,picture);
+                            await web.CoreWebView2.ExecuteScriptAsync("document.querySelector('.hud-layout').close()");
+                        }
+                        foreach (var page in new[] { "overview", "wheel", "performance", "crosshair", "tasks", "treasures", "player-position", "general", "hotkeys", "wheel-menu", "position-settings", "marker-settings", "task-settings", "performance-settings", "account", "diagnostics" })
+                        {
+                            if (page == "account")
+                                await web.CoreWebView2.ExecuteScriptAsync("[state.account,state.treasures.destination]=window.mockSession");
+                            await web.CoreWebView2.ExecuteScriptAsync(page == "wheel-menu"
+                                ? "window.DayZMapCompanion.openTab('wheel'); document.querySelector('#wheel-name').click()"
+                                : $"window.DayZMapCompanion.openTab('{page}')");
+                            if (page == "task-settings" || page == "position-settings")
+                                await web.CoreWebView2.ExecuteScriptAsync("document.querySelector('#editor details').open=true");
+                            if (page == "performance-settings")
+                            {
+                                using var metricsPreview = PerformanceOverlayRenderer.Render(new System.Drawing.Size(265,42),settings.Performance,new PerformanceSnapshot(Fps:124,Ping:42));
+                                using var png = new MemoryStream();
+                                metricsPreview.Save(png,System.Drawing.Imaging.ImageFormat.Png);
+                                await web.CoreWebView2.ExecuteScriptAsync("document.querySelector('[data-settings-disclosure=performance-connection]').open=false;showOverlay('data:image/png;base64,"+Convert.ToBase64String(png.ToArray())+"')");
+                            }
+                            await Task.Delay(130);
+                            using var screenshot = File.Create(Path.Combine(output, page + ".png"));
+                            await web.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, screenshot);
+                        }
+                    }
+                    await web.CoreWebView2.ExecuteScriptAsync("[state.account,state.treasures.destination]=window.originalSession");
                     form.ClientSize = new System.Drawing.Size(1060, 900);
                     await Task.Delay(100);
                     var treasureResult = await web.CoreWebView2.ExecuteScriptAsync("""
@@ -406,17 +708,23 @@ internal static class EditorRenderingTests
                     foreach (var (width, height) in new[] { (1060, 700), (1586, 900), (1920, 1032), (2500, 900), (1060, 900) })
                     {
                         form.ClientSize = new System.Drawing.Size(width, height);
-                        await Task.Delay(100);
+                        // Wait for WebView2 to apply both the native resize and the media query.
+                        for (var attempt = 0; attempt < 30; attempt++)
+                        {
+                            await Task.Delay(60);
+                            if (await web.CoreWebView2.ExecuteScriptAsync($"Math.abs(window.innerWidth * devicePixelRatio - {width}) <= 1 && !!document.querySelector(innerWidth > 1160 ? '.treasure-capture-side #treasure-capture-detail' : '.treasure-inline #treasure-capture-detail')") == "true") break;
+                        }
                         var captureLayout = await web.CoreWebView2.ExecuteScriptAsync("""
                             (() => {
                                 const wide = window.innerWidth > 1160;
                                 const host = document.querySelector(wide ? ".treasure-capture-side" : ".treasure-inline");
                                 const capture = document.querySelector('[data-treasure-select="second"]');
-                                return !!host?.querySelector('[data-treasure-x="second"]')
-                                    && capture.getAttribute(wide ? "aria-pressed" : "aria-expanded") === "true";
+                                return (!!host?.querySelector('[data-treasure-x="second"]')
+                                    && capture?.getAttribute(wide ? "aria-pressed" : "aria-expanded") === "true") ||
+                                    {width:innerWidth, editorWidth:one("#editor").clientWidth, side:getComputedStyle(one(".treasure-workspace")).getPropertyValue("--treasure-side"), tab:activeTab,id:selectedTreasureId,wide,layout:document.querySelector("#treasure-capture-detail")?.parentNode.className,pressed:capture?.getAttribute("aria-pressed")};
                             })()
                             """);
-                        if (captureLayout != "true") throw new Exception($"Capture selection or placement at {width}px");
+                        if (captureLayout != "true") throw new Exception($"Capture selection or placement at {width}px: {captureLayout}");
                         var layoutResult = await web.CoreWebView2.ExecuteScriptAsync("""
                             (() => {
                                 window.DayZMapCompanion.openTab("overview");
@@ -470,7 +778,7 @@ internal static class EditorRenderingTests
                                 window.DayZMapCompanion.openTab("updates");
                                 const status = rect(".update-status"), notes = rect(".update-notes-slot");
                                 const actions = rect('[data-command="installUpdate"]');
-                                if (status.bottom <= notes.top && notes.bottom <= actions.top
+                                if (status.bottom <= actions.top && actions.bottom <= notes.top
                                     && Math.abs(notes.left - actions.left) < 2
                                     && !document.querySelector(".settings-workspace")) arranged.push("updates");
                                 window.DayZMapCompanion.openTab("crosshair");
