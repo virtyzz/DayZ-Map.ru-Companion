@@ -10,6 +10,50 @@ internal static class GpsOptimizationTests
         if (!success) throw new Exception(reason);
     }
 
+    public static async Task MapFeed()
+    {
+        var bridge = new PlayerPositionMapBridge(() => new TreasureDestinationSession(new string('m', 32),
+            DateTimeOffset.MaxValue, [new("cherno", "Chernarus", 15360, 15360)], []));
+        bridge.SetTrackingEnabled(true);
+        var settings = new PlayerPositionTrackingSettings { MapId = "cherno" };
+        var callbacks = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+        var samples = new List<double?>();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var postedAgain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var feed = new SessionMapPositionFeed(bridge, action =>
+        {
+            callbacks.Enqueue(action);
+            if (samples.Count > 0) postedAgain.TrySetResult();
+        }, () =>
+        {
+            samples.Add(bridge.GetLatestPosition()?.X);
+            return release.Task;
+        });
+        void Publish(int x) => bridge.Queue(settings, new PlayerPosition(x, 12, 6100, DateTimeOffset.UtcNow));
+        void Dispatch()
+        {
+            if (!callbacks.TryDequeue(out var callback)) throw new Exception("Missing GPS update");
+            callback();
+        }
+        await Task.Run(() => { for (int i = 1; i <= 100; i++) Publish(i); });
+        Check(callbacks.Count == 1, "GPS callbacks accumulated before UI dispatch");
+        Dispatch();
+        Check(samples.SequenceEqual(new double?[] { 100 }), "Map did not receive latest private sample");
+        for (int i = 101; i <= 200; i++) Publish(i);
+        Check(callbacks.IsEmpty, "Concurrent dispatch while WebView2 is busy");
+        release.SetResult();
+        await postedAgain.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Dispatch();
+        Check(samples.Count == 2 && samples[1] == 200, "Lost latest measurement during refresh");
+        bridge.SetTrackingEnabled(false);
+        Dispatch();
+        Check(samples.Count == 3 && samples[2] == null, "Disabled tracking left a marker");
+        feed.Dispose();
+        bridge.SetTrackingEnabled(true);
+        Publish(201);
+        Check(callbacks.IsEmpty, "Hidden map still receiving updates");
+    }
+
     public static void Buffers()
     {
         using var pool = new CaptureBitmapPool();

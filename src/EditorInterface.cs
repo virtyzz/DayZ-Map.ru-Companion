@@ -137,6 +137,7 @@ internal sealed partial class EditorForm
                 {
                     "wheel" => LiveLayoutForm.Piece.Wheel,
                     "tasks" => LiveLayoutForm.Piece.Tasks,
+                    "map" => LiveLayoutForm.Piece.Map,
                     "fps" => LiveLayoutForm.Piece.Metrics,
                     _ => LiveLayoutForm.Piece.Aim
                 };

@@ -8,7 +8,7 @@ const sendUi = (action, data={}) => post({type:"interface",action,...data});
 const navigationNames = Object.fromEntries(navigation.flatMap(n=>n.tab?[n.tab]:n.tabs.map(([key,title])=>[key,n.label+" → "+title])));
 const pageNames={...navigationNames};
 for(const [,settings,label] of sectionLinks)pageNames[settings]=label+" → Настройки";
-const layoutPieces={crosshair:"aim",wheel:"wheel",tasks:"tasks",performance:"fps"};
+const layoutPieces={overview:"map",crosshair:"aim",wheel:"wheel",tasks:"tasks",performance:"fps"};
 function layoutButton(page){
   const button=document.createElement("button");
   button.className="action";
@@ -24,7 +24,11 @@ function styleSidebar(){
   const nav=one("#nav");
   for(const [index,title] of [[7,"Приложение"],[4,"Инструменты"],[0,"Игровая сессия"]])
     nav.children[index]?.insertAdjacentHTML("beforebegin",`<div class="nav-label">${title}</div>`);
-  if(!one(".footnote")) nav.insertAdjacentHTML("afterend",`<div class="footnote">${btn("search","Поиск   Ctrl + K")}Companion  v${esc(state.version)}</div>`);
+  if(!one(".footnote")) nav.insertAdjacentHTML("afterend",`<div class="footnote">
+    <button type="button" class="action" data-ui="search" aria-label="Поиск по настройкам" aria-keyshortcuts="Control+k" title="Поиск по настройкам (Ctrl + K)">
+      <svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="7"/><path d="M16 16l5 5"/></svg>
+      <span>Поиск   Ctrl + K</span>
+    </button><span>Companion  v${esc(state.version)}</span></div>`);
   one('[data-nav-group="application"]').toggleAttribute("data-new",!!state.update?.IsUpdateAvailable);
   const css=document.documentElement.style;
   css.setProperty("--accent",prefs().Accent);
@@ -34,22 +38,23 @@ function styleSidebar(){
   one("#layout").style.zoom=zoom;
   one("#layout").style.height=100/zoom+"vh";
 }
-let toastTimer,checkedAt;
+let toastTimer,checkedAt,toastSource;
 const failures = new Map();
 function clearEditorError(){
   failures.delete(activeTab);
   if(one("#failure"))one("#failure").textContent="";
 }
-function reportFailure(message){
-  failures.set(activeTab,message);
+function reportFailure(message,source){
+  failures.set(activeTab,{message,source});
   if(one("#failure"))one("#failure").textContent=message;
   one("#toast").classList.remove("success");
 }
-function notice(message,success=true){
+function notice(message,success=true,source){
   if(!state)return;
-  if(!success)reportFailure(message);
+  if(!success)reportFailure(message,source);
   if(!prefs().Notifications)return;
   const t=one("#toast");
+  toastSource=source;
   t.textContent=(success?"✓  ":"⚠  ")+message;
   t.classList.toggle("success",success);
   t.classList.add("show");
@@ -60,6 +65,18 @@ function notice(message,success=true){
 function observeChanges(prev,next){
   if(next.update && JSON.stringify(prev?.update)!==JSON.stringify(next.update))checkedAt=Date.now();
   if(!prev)return;
+  if(prev.account?.connectionError && prev.account.connectionError!==next.account?.connectionError){
+    for(const [tab,error] of failures){
+      if(error.source!=="connection")continue;
+      if(tab===activeTab)clearEditorError();
+      else failures.delete(tab);
+    }
+    if(toastSource==="connection"){
+      clearTimeout(toastTimer);
+      one("#toast").classList.remove("show");
+      toastSource=undefined;
+    }
+  }
   if(prev.config.ActiveProfileId!==next.config.ActiveProfileId){undo=[];redo=[];lastEdit=0}
   if(next.playerPosition?.diagnostics?.CapturedAt!==prev.playerPosition?.diagnostics?.CapturedAt && activeTab==="position-settings" && next.playerPosition?.diagnostics){
     const result=next.playerPosition.diagnostics;
@@ -67,7 +84,9 @@ function observeChanges(prev,next){
   }
   for(const key of ["treasures","account"]){
     const text=next[key]?.feedback;
-    if(text && text!==prev[key]?.feedback)notice(text,!/ошиб|не удалось|остановлена|недоступ|отказ/i.test(text));
+    if(!text || text===prev[key]?.feedback)continue;
+    if(key==="account" && text===next.account.connectionError)notice(text,false,"connection");
+    else notice(text,!/ошиб|не удалось|остановлена|недоступ|отказ/i.test(text));
   }
   if(next.battlePass?.snapshot?.UpdatedAt!==prev.battlePass?.snapshot?.UpdatedAt)lastTasks=prev.battlePass?.snapshot?.Tasks || [];
 }
@@ -84,15 +103,11 @@ const fieldHelp={
 function enhancePage(editor){
   one(".scene-picker")?.remove();
   const heading=one("h1,h2",editor);
-  heading.insertAdjacentHTML("beforeend",`<div class="bad intro" id="failure">${esc(failures.get(activeTab))}</div>`);
+  heading.insertAdjacentHTML("beforeend",`<div class="bad intro" id="failure">${esc(failures.get(activeTab)?.message)}</div>`);
   const top=heading.closest(".section-tools")||heading;
   const add=html=>top.insertAdjacentHTML("afterend",html);
   const d=state.dayZ.status, p=state.playerPosition.settings, ui=state.interfaceData;
   switch(activeTab){
-    case "overview":
-      one(".session-coordinates").insertAdjacentHTML("afterend",`<div class="cluster"><span class="limit" data-age></span>${btn("copy","Копировать")}${btn("center","В центр")}</div>`);
-      one(".session-markers h2").insertAdjacentHTML("beforeend",' <span id="count"></span>');
-      break;
     case "player-position": positionPage(p);break;
     case "position-settings": positionPreview(p,ui);break;
     case "wheel": wheelPage(add);break;
@@ -145,7 +160,7 @@ document.addEventListener("click",event=>{
 function gps(){
   const p=state.playerPosition.settings;
   const seconds=state.measured?Math.max(0,Math.floor((Date.now()-Date.parse(state.measured))/1000)):Infinity;
-  const fresh=p.Enabled&&!p.Paused&&seconds<5&&Number.isInteger(p.LastX)&&Number.isInteger(p.LastZ);
+  const fresh=p.Enabled&&!p.Paused&&seconds<5&&Number.isFinite(p.LastX)&&Number.isFinite(p.LastZ);
   const age=Number.isFinite(seconds) ? (seconds<60 ? seconds+" с назад" : stamp(state.measured)) : "";
   return {fresh,age};
 }
@@ -153,20 +168,18 @@ function refreshLive(){
   if(!state)return;
   const syncTime=one("#cloud-time");
   if(syncTime)syncTime.textContent="Синхронизация · "+stamp(state.account.lastSync);
-  const g=gps(),d=state.dayZ.status,p=state.playerPosition.settings,v=state.performance||{};
-  const hasCoordinates=Number.isInteger(p.LastX)&&Number.isInteger(p.LastZ);
+  const g=gps(),p=state.playerPosition.settings,v=state.performance||{};
+  const hasCoordinates=Number.isFinite(p.LastX)&&Number.isFinite(p.LastZ);
   const age=one("[data-age]");
   if(age){
     age.hidden=!hasCoordinates||!g.age;
-    age.textContent=age.hidden?"":g.age;
+    const precise=g.fresh&&Date.parse(state.preciseUntil)>Date.now();
+    age.textContent=age.hidden?"":(precise?"LBmaster · ":"")+g.age;
   }
   const copy=one('[data-ui="copy"]');
   if(copy)copy.disabled=!hasCoordinates;
-  const count=one("#count");
-  if(count){
-    count.textContent=v.Server&&d.MarkerServer===v.Server?d.SessionMarkers.length:"";
-    one('[data-ui="center"]').disabled=!g.fresh||!v.Server;
-  }
+  const center=one('[data-ui="center"]');
+  if(center)center.disabled=!g.fresh||!v.Server;
   if(one("#ready"))wheelStatus();
   if(one("#graphs"))drawGraphs();
   if(one("#overlay"))drawOverlay();
@@ -231,16 +244,12 @@ document.addEventListener("submit",e=>{
   document.activeElement.blur();
   if(data.get("titleField").trim())post({type:"treasure",action:"create-profile",mapId:data.get("map"),name:data.get("titleField").trim()});
 });
-function wheelMarker(name){
-  return (Object.hasOwn(wheelIcons,name)?treasureMarkerTypes.find(m=>m.id===wheelIcons[name]):treasureMarkerTypes.find(m=>m.name===name))||treasureMarkerTypes[0];
+function wheelMarker(index){
+  return treasureMarkerTypes.find(m=>m.id===state.config.Wheel.Types[index])||treasureMarkerTypes[0];
 }
 function bindSectorPicker(input){
   const menu=one("#wheel-labels"), toggle=one("button",input.parentElement);
-  const names=[...new Set([...state.wheelDefaults,...treasureMarkerTypes.map(item=>item.name)])];
-  const markerIcon=name=>treasureMarkerIcon(wheelMarker(name).id,"currentColor");
-  const showIcon=()=>one(".sector-icon").innerHTML=markerIcon(input.value.trim());
-  showIcon();
-  input.addEventListener("change",()=>{if(!input.value.trim())input.value=state.config.Wheel.Labels[sector];showIcon()});
+  const selected=wheelMarker(sector);
   let current=-1;
   function close(){
     menu.hidden=true;
@@ -260,9 +269,9 @@ function bindSectorPicker(input){
   }
   function open(filter=""){
     close();
-    const matches=names.filter(name=>name.toLowerCase().includes(filter.trim().toLowerCase()));
+    const matches=treasureMarkerTypes.filter(item=>item.name.toLowerCase().includes(filter.trim().toLowerCase()));
     if(!matches.length)return;
-    menu.innerHTML=matches.map((name,i)=>`<div role="option" id="label-${i}">${markerIcon(name)}${esc(name)}</div>`).join("");
+    menu.innerHTML=matches.map((item,i)=>`<div role="option" id="label-${i}" data-type="${item.id}">${treasureMarkerIcon(item.id,item.color)}${esc(item.name)}</div>`).join("");
     const box=input.getBoundingClientRect();
     const below=innerHeight-box.bottom;
     const above=below<230&&box.top>below;
@@ -271,16 +280,16 @@ function bindSectorPicker(input){
     menu.hidden=false;
     menu.scrollTop=0;
     input.setAttribute("aria-expanded","true");
-    highlight(matches.indexOf(input.value));
+    highlight(filter ? 0 : matches.indexOf(selected));
   }
   function choose(item){
-    input.value=item.textContent;
     close();
-    input.dispatchEvent(new Event("change",{bubbles:true}));
+    input.value=item.textContent;
+    if(item.dataset.type!==selected.id)update(c=>c.Wheel.Types[sector]=item.dataset.type);
   }
-  input.onclick=()=>open();
-  input.oninput=()=>{showIcon();open(input.value)};
-  input.onblur=close;
+  input.onclick=()=>{input.select();open()};
+  input.oninput=()=>open(input.value);
+  input.onblur=()=>{close();input.value=selected.name};
   toggle.onmousedown=menu.onmousedown=e=>e.preventDefault();
   toggle.onclick=()=>{input.focus();if(menu.hidden)open();else close()};
   menu.onclick=e=>{const option=e.target.closest('[role="option"]');if(option)choose(option)};
@@ -290,7 +299,7 @@ function bindSectorPicker(input){
       if(menu.hidden)open();
       const n=menu.children.length;
       if(n)highlight(e.key==="ArrowDown"?(current+1)%n:current<=0?n-1:current-1);
-    }else if(e.key==="Escape"&&!menu.hidden)close();
+    }else if(e.key==="Escape"){close();input.value=selected.name}
     else if(e.key==="Enter"){
       if(current>=0)choose(menu.children[current]);
       else input.blur();
@@ -304,19 +313,23 @@ function wheelPage(add){
   const point=(i,r)=>[180+r*Math.sin(i*Math.PI/4),180-r*Math.cos(i*Math.PI/4)];
   const shape=i=>`M${point(i-.5,174)} A174 174 0 0 1 ${point(i+.5,174)} L${point(i+.5,54)} A54 54 0 0 0 ${point(i-.5,54)}Z`;
   const shortcut=displayHotkey(w.Binding);
-  const colorAt=i=>w.Colors[i]||wheelMarker(w.Labels[i]).color;
+  const colorAt=i=>w.Colors[i]||wheelMarker(i).color;
   const slices=w.Labels.map((name,i)=>{
     const [x,y]=point(i,116);
-    return `<path tabindex="0" role="button" aria-label="${i+1} · ${esc(name)}" class="${i===sector?"selected":""}" data-slice="${i}" aria-pressed="${i===sector}" d="${shape(i)}"><title>${esc(name)}</title></path><text x="${x}" y="${y+14}">${esc(name.length>11?name.slice(0,10)+"…":name)}</text><use class="dial-icon" x="${x-11}" y="${y-21}" width="22" height="22" href="#${wheelMarker(name).id}" style="color:${w.Colors[i]||"var(--text)"}"/>`;
+    return `<path tabindex="0" role="button" aria-label="${i+1} · ${esc(name)}" class="${i===sector?"selected":""}" data-slice="${i}" aria-pressed="${i===sector}" d="${shape(i)}"><title>${esc(name)}</title></path><text x="${x}" y="${y+14}">${esc(name.length>11?name.slice(0,10)+"…":name)}</text><use class="dial-icon" x="${x-11}" y="${y-21}" width="22" height="22" href="#${wheelMarker(i).id}" style="color:${colorAt(i)}"/>`;
   }).join("");
   const first=one("[data-wheel-enabled]").closest("label");
   first.insertAdjacentHTML("afterend",panel(`<div id="ready" class="cluster"></div><div class="wheel-grid">
     <div class="dial"><svg viewBox="0 0 360 360">${slices}<path class="sector-border" aria-hidden="true" d="${shape(sector)}"/><text x="180" y="180" class="center" style="font-size:${Math.min(26,144/shortcut.length)}px">${esc(shortcut)}</text></svg></div>
     <div class="compact-stack"><h3>Сектор ${sector+1} · ${"↑↗→↘↓↙←↖"[sector]}</h3>
+    <label for="wheel-name">Название метки</label>
+    <input id="wheel-name" type="text" maxlength="300" value="${esc(w.Labels[sector])}" autocomplete="off">
+    <label for="wheel-type">Тип метки</label>
     <div class="sector-picker">
-      <span class="sector-icon"></span><input id="wheel-name" type="text" maxlength="24" value="${esc(w.Labels[sector])}" autocomplete="off"
-        role="combobox" aria-label="Название сектора" aria-autocomplete="list" aria-expanded="false" aria-controls="wheel-labels">
-      <button type="button" aria-label="Выбрать метку" tabindex="-1">▾</button>
+      <span class="sector-icon">${treasureMarkerIcon(wheelMarker(sector).id,colorAt(sector))}</span>
+      <input id="wheel-type" type="text" value="${esc(wheelMarker(sector).name)}" autocomplete="off"
+        role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="wheel-labels">
+      <button type="button" aria-label="Выбрать тип метки" tabindex="-1">▾</button>
       <div id="wheel-labels" role="listbox" hidden></div>
     </div>
     <div class="cluster"><label class="cluster">Цвет метки <input type="color" id="wheel-color" value="${colorAt(sector)}"></label>
@@ -333,21 +346,21 @@ function wheelPage(add){
   historyButtons(one(".section-tools .actions"));
   one("#wheel-test").prepend(one('[data-command="previewWheel"]'));
   const input=one("#wheel-name");
-  bindSectorPicker(input);
+  bindSectorPicker(one("#wheel-type"));
   const swatch=one("#wheel-color"),symbol=one(".dial .selected").nextElementSibling.nextElementSibling;
-  swatch.oninput=()=>symbol.style.color=swatch.value;
+  swatch.oninput=()=>{
+    symbol.style.color=swatch.value;
+    one(".sector-icon").innerHTML=treasureMarkerIcon(wheelMarker(sector).id,swatch.value);
+  };
   swatch.onchange=()=>update(c=>c.Wheel.Colors[sector]=swatch.value);
   one("#wheel-color-reset").onclick=()=>update(c=>c.Wheel.Colors[sector]=null);
   input.onchange=e=>{
-    const name=e.target.value.trim();
+    const name=e.target.value.trim()||state.config.Wheel.Labels[sector];
     if(name===state.config.Wheel.Labels[sector]){input.value=name;return}
     input.value=name;
     one(".dial .selected").setAttribute("aria-label",`${sector+1} · ${name}`);
     one(".dial .selected").nextElementSibling.textContent=name.length>11?name.slice(0,10)+"…":name;
-    const marker=wheelMarker(name);
-    symbol.setAttribute("href","#"+marker.id);
-    swatch.value=state.config.Wheel.Colors[sector]||marker.color;
-    symbol.style.color=state.config.Wheel.Colors[sector]||"var(--text)";
+    one(".dial .selected title").textContent=name;
     update(c=>c.Wheel.Labels[sector]=name,{render:false});
   };
 
@@ -366,7 +379,7 @@ function wheelPage(add){
     if(!from||!to)return dial.onpointercancel();
     sector=+to;
     if(to===from)render();
-    else update(c=>{for(const a of [c.Wheel.Labels,c.Wheel.Colors])[a[from],a[to]]=[a[to],a[from]]});
+    else update(c=>{for(const a of [c.Wheel.Labels,c.Wheel.Types,c.Wheel.Colors])[a[from],a[to]]=[a[to],a[from]]});
   };
   dial.onkeydown=e=>{
     if(!["Enter"," "].includes(e.key))return;
@@ -392,10 +405,16 @@ function wheelStatus(){
   let map=state.performance?.MapName?.toLowerCase().replace(/[^a-z0-9]/g,"")||"";
   if(map.startsWith("chernarus"))map="cherno";
   const chosen=dest?.Profiles?.find(p=>p.Writable&&p.MapId===map&&p.Id===w.Profiles[dest.SessionId+":"+map]);
-  const html=(state.account.user?"":btn("go:account","Войти"))+(gps().fresh?"":btn("go:player-position","Проверить GPS"))+btn("target",chosen?.Name||(map?"Выбрать профиль":"Карты и профили"));
+  const target=w.UseOverviewProfile?"Профиль из «Обзора»":chosen?.Name||(map?"Выбрать профиль":"Карты и профили");
+  const html=(state.account.user?"":btn("go:account","Войти"))+(gps().fresh?"":btn("go:player-position","Проверить GPS"))+btn("target",target);
   if(one("#ready").dataset.html!==html){one("#ready").dataset.html=html;one("#ready").innerHTML=html}
 }
 actions.target=()=>reveal(one('[data-settings-disclosure="dial0"]'));
+actions.mapSettings=()=>{
+  selectEditorTab("general");
+  render();
+  reveal(one("[data-map-settings]"));
+};
 actions.go=tab=>{selectEditorTab(tab);render()};
 function markersPage(add,d){
   if(activeTab==="dayz"){
@@ -519,7 +538,7 @@ function drawOverlay(){
 
 let undo=[],redo=[],lastEdit=0,replaying=false;
 const wheelUndo=[],wheelRedo=[];
-const sectors=w=>({Labels:[...w.Labels],Colors:[...w.Colors]});
+const sectors=w=>({Labels:[...w.Labels],Types:[...w.Types],Colors:[...w.Colors]});
 function recordEdit(prev,next){
   if(replaying)return;
   if(activeTab==="wheel"&&JSON.stringify(sectors(prev.Wheel))!==JSON.stringify(sectors(next.Wheel))){
@@ -795,7 +814,7 @@ function keysPage(add){
   for(const row of rows){
     const button=one("[data-hotkey]",row),key=button?.dataset.hotkey||"Wheel";
     row.dataset.key=key;
-    if(button&&hotkeyCapture!==key)button.innerHTML=shortcut(key).split("+").map(x=>`<kbd>${esc(x.trim())}</kbd>`).join("+");
+    if(button&&hotkeyCapture!==key)button.innerHTML=shortcut(key).split(/\+(?=.)/).map(x=>`<kbd>${esc(x.trim())}</kbd>`).join("+");
     for(const el of all("[data-hotkey-clear],[data-hotkey-default]",row)){
       el.title=el.textContent;el.setAttribute("aria-label",el.title);el.textContent=el.hasAttribute("data-hotkey-clear")?"×":"↺";
     }
@@ -928,7 +947,9 @@ actions.layout=()=>{
   monitors.sort((a,b)=>Number(b.Primary)-Number(a.Primary));
   const screens=[...(state.gameArea?[{DisplayName:"Окно DayZ",Bounds:state.gameArea}]:[]),...monitors];
   if(!screens.length)screens.push({DisplayName:"Экран",Bounds:{Width:screen.width,Height:screen.height}});
+  const mapSettings=state.dayZ.settings.MapOverlay;
   const parts={
+    map:{name:"Карта",x:mapSettings.Left,y:mapSettings.Top,w:mapSettings.Width,h:mapSettings.Height,minW:160,maxW:32768,minH:160,maxH:32768},
     aim:{name:"Прицел",x:config.AimOffsetX,y:config.AimOffsetY,size:config.AimScale,center:true,min:25,max:400},
     wheel:{name:"Колесо меток",x:wheel.OffsetX,y:wheel.OffsetY,size:wheel.Diameter,center:true,min:260,max:1000},
     tasks:{name:"Задания",x:bp.Left,y:bp.Top,w:bp.Width,h:bp.Height,minW:220,maxW:900,minH:92,maxH:850},
@@ -941,7 +962,7 @@ actions.layout=()=>{
     <select aria-label="Область предпросмотра">${screens.map((m,i)=>`<option value="${i}">${esc(m.DisplayName)} · ${m.Bounds.Width} × ${m.Bounds.Height}</option>`).join("")}</select></div>
     <div class="hud-main"><div class="hud-viewport"><div class="hud-board" tabindex="0" aria-label="Расположение на экране">
     ${Object.entries(parts).map(([id,p])=>`<div data-piece="${id}" aria-label="${p.name}">
-      ${id==="tasks"?`<div class="hud-tasks"><b>Задания</b><div>${esc(state.battlePass.snapshot?.Tasks?.[0]?.Title||"Ежедневные задания")}</div><progress max="100" value="60"></progress></div>`:'<img draggable="false" alt="">'}
+      ${id==="map"?`<div class="hud-tasks" style="opacity:${mapSettings.Opacity/100};display:grid;place-items:center">Карта</div>`:id==="tasks"?`<div class="hud-tasks"><b>Задания</b><div>${esc(state.battlePass.snapshot?.Tasks?.[0]?.Title||"Ежедневные задания")}</div><progress max="100" value="60"></progress></div>`:'<img draggable="false" alt="">'}
       ${["se","sw","ne","nw","e","w","n","s"].map(edge=>`<i data-edge="${edge}" style="cursor:${edge}-resize"></i>`).join("")}</div>`).join("")}</div></div>
     <aside><div class="hud-tabs">${Object.entries(parts).map(([id,p])=>`<div class="hud-layer"><input type="checkbox" checked data-show="${id}" title="Показать в макете" aria-label="${p.name} в макете"><button class="action" data-part="${id}">${p.name}</button></div>`).join("")}</div>
     <div class="hud-numbers"></div>
@@ -1032,7 +1053,8 @@ actions.layout=()=>{
   };
   el("[data-restore]").onclick=()=>{parts[selected]=clone(initial[selected]);changed.delete(selected);draw()};
   el("[data-layout-default]").onclick=()=>{
-    if(selected==="tasks")move({x:24,y:160,w:360,h:470});
+    if(selected==="map")move({x:24,y:96,w:480,h:480});
+    else if(selected==="tasks")move({x:24,y:160,w:360,h:470});
     else if(selected==="fps"){
       const {Left:x,Top:y,Width:w,Height:h}=state.performanceDefaults;
       move({x,y,w,h});
@@ -1096,7 +1118,10 @@ actions.layout=()=>{
     });
     const placement=p=>({Left:p.x,Top:p.y,Width:p.w,Height:p.h});
     if(changed.has("tasks"))updateBattlePass(s=>Object.assign(s,placement(tasks)));
-    if(changed.has("fps"))updateDayZ(s=>Object.assign(s.Performance,placement(fps)));
+    if(changed.has("fps")||changed.has("map"))updateDayZ(s=>{
+      if(changed.has("fps"))Object.assign(s.Performance,placement(fps));
+      if(changed.has("map"))Object.assign(s.MapOverlay,placement(parts.map));
+    });
   };
   const observer=new ResizeObserver(draw);
   modal.onclose=()=>{observer.disconnect();modal.remove();syncSessionMapPlacement()};

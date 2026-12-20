@@ -6,12 +6,13 @@ namespace CrosshairMarker;
 // A single interactive layered window. All coordinates are client pixels of DayZ.
 internal sealed class LiveLayoutForm : Form
 {
-    internal enum Piece { Aim, Wheel, Tasks, Metrics }
+    internal enum Piece { Aim, Wheel, Tasks, Metrics, Map }
     [Flags] internal enum Edge { None=0, Left=1, Right=2, Top=4, Bottom=8 }
-    private static readonly string[] Names = ["Прицел","Колесо","Задания","Мониторинг"];
+    private static readonly string[] Names = ["Прицел","Колесо","Задания","Мониторинг","Карта"];
     private static readonly Color Accent = Color.FromArgb(0,226,237);
     private readonly AppConfig config;
     private readonly PerformanceSettings metrics;
+    private readonly int mapAlpha;
     private readonly PerformanceSnapshot snapshot;
     private readonly BattlePassOverlayForm tasks = new();
     private readonly Dictionary<Piece, Rectangle> original;
@@ -28,14 +29,15 @@ internal sealed class LiveLayoutForm : Form
     private Edge edge;
     private bool draggingBar, dirty = true, snap = true;
     private int frame;
-    private const int Cell = 102;
+    private const int Cell = 91;
 
     public LiveLayoutForm(Rectangle area, IntPtr game, AppConfig config, BattlePassSettings quests,
-        BattlePassSnapshot questSnapshot, IEnumerable<ManualTask> manual, PerformanceSettings metrics, PerformanceSnapshot snapshot, Piece selected = Piece.Aim)
+        BattlePassSnapshot questSnapshot, IEnumerable<ManualTask> manual, PerformanceSettings metrics, PerformanceSnapshot snapshot, Piece selected = Piece.Aim, MapOverlaySettings? map = null)
     {
         this.selected = selected;
         this.config = config;
         this.metrics = metrics;
+        mapAlpha = (map?.Opacity ?? 50) * 255 / 100;
         this.snapshot = snapshot with { Fps = snapshot.Fps ?? 124, Ping = snapshot.Ping ?? 42 };
         this.game = game;
         AutoScaleMode = AutoScaleMode.None;
@@ -60,11 +62,12 @@ internal sealed class LiveLayoutForm : Form
             [Piece.Aim] = Center((int)Math.Round(config.AimScale*1.6),config.AimOffsetX,config.AimOffsetY),
             [Piece.Wheel] = Center(diameter,wheel.OffsetX,wheel.OffsetY),
             [Piece.Tasks] = Fit(new Rectangle(quests.Left,quests.Top,quests.Width,quests.Height),area.Size),
+            [Piece.Map] = (map ?? new MapOverlaySettings()).GetBounds(new Rectangle(Point.Empty,area.Size)),
             [Piece.Metrics] = metrics.GetBounds(new Rectangle(Point.Empty,area.Size))
         };
         boxes = new(original);
         // Keep the floating controls clear of the user's existing arrangement.
-        bar = new[] {Height-92,24}.Select(y=>new Rectangle((Width-Cell*8)/2,y,Cell*8,68))
+        bar = new[] {Height-92,24}.Select(y=>new Rectangle((Width-Cell*9)/2,y,Cell*9,68))
             .MinBy(candidate=>boxes.Values.Sum(r=>{
                 var overlap=Rectangle.Intersect(candidate,r);
                 return overlap.Width*overlap.Height;
@@ -137,16 +140,26 @@ internal sealed class LiveLayoutForm : Form
             return new Rectangle(r.X+(int)Math.Floor((r.Width-side)*(1-sx)/2d),
                 r.Y+(int)Math.Floor((r.Height-side)*(1-sy)/2d),side,side);
         }
-        bool quest = id==Piece.Tasks;
-        int w = sx==0 ? r.Width : Math.Clamp(r.Width+Round(sx*dx),quest?220:120,Math.Min(availableX,quest?900:1200));
-        int h = sy==0 ? r.Height : Math.Clamp(r.Height+Round(sy*dy),quest?92:32,Math.Min(availableY,quest?850:500));
+        var (minW,minH,maxW,maxH) = id switch
+        {
+            Piece.Map => (160,160,screen.Width,screen.Height),
+            Piece.Tasks => (220,92,900,850),
+            _ => (120,32,1200,500)
+        };
+        int w = sx==0 ? r.Width : Math.Clamp(r.Width+Round(sx*dx),minW,Math.Min(availableX,maxW));
+        int h = sy==0 ? r.Height : Math.Clamp(r.Height+Round(sy*dy),minH,Math.Min(availableY,maxH));
         return new Rectangle(sx<0?r.Right-w:r.X,sy<0?r.Bottom-h:r.Y,w,h);
     }
 
     public bool Changed(Piece id) => boxes[id] != original[id];
 
-    public void ApplyTo(AppConfig target, BattlePassSettings quests, PerformanceSettings performance)
+    public void ApplyTo(AppConfig target, BattlePassSettings quests, PerformanceSettings performance, MapOverlaySettings? map = null)
     {
+        if (map != null && Changed(Piece.Map))
+        {
+            var r = boxes[Piece.Map];
+            (map.Left,map.Top,map.Width,map.Height) = (r.X,r.Y,r.Width,r.Height);
+        }
         var aim=boxes[Piece.Aim];
         var wheel=boxes[Piece.Wheel];
         var q=boxes[Piece.Tasks];
@@ -215,7 +228,13 @@ internal sealed class LiveLayoutForm : Form
             foreach (var id in FrontFirst().Reverse())
             {
                 var r=boxes[id];
-                if (id==Piece.Wheel && selected==Piece.Aim && r.IntersectsWith(boxes[Piece.Aim]))
+                if (id==Piece.Map)
+                {
+                    using var shade = new SolidBrush(Color.FromArgb(mapAlpha,20,45,43));
+                    g.FillRectangle(shade,r);
+                    g.DrawString("Карта",label,Brushes.White,r,format);
+                }
+                else if (id==Piece.Wheel && selected==Piece.Aim && r.IntersectsWith(boxes[Piece.Aim]))
                 {
                     using var tint = new ImageAttributes();
                     tint.SetColorMatrix(new ColorMatrix { Matrix33 = .50f });
@@ -232,13 +251,13 @@ internal sealed class LiveLayoutForm : Form
             var active=boxes[selected];
             g.DrawString($"≡  {Names[(int)selected]}     X {active.X}    Y {active.Y}     {active.Width} × {active.Height}       ПКМ скрывает блок    •    Enter применяет    •    Esc отменяет",
                 label,Brushes.LightGray,new Rectangle(bar.Left,bar.Top,bar.Width,31),format);
-            for (int i=0;i<8;i++)
+            for (int i=0;i<9;i++)
             {
                 var cell=new Rectangle(bar.Left+i*Cell+3,bar.Top+32,Cell-6,32);
-                if (i==7) g.FillRectangle(fill,cell);
-                if (i==(int)selected || i==4 && snap) g.DrawRectangle(accent,cell);
-                var title=i<4?Names[i]:i switch {4=>"Сетка",5=>"Вернуть",6=>"Отмена",_=>"Применить"};
-                g.DrawString(title,label,i==7?Brushes.Black:i<4 && hidden.Contains((Piece)i)?Brushes.Gray:Brushes.White,cell,format);
+                if (i==8) g.FillRectangle(fill,cell);
+                if (i==(int)selected || i==5 && snap) g.DrawRectangle(accent,cell);
+                var title=i<5?Names[i]:i switch {5=>"Сетка",6=>"Вернуть",7=>"Отмена",_=>"Применить"};
+                g.DrawString(title,label,i==8?Brushes.Black:i<5 && hidden.Contains((Piece)i)?Brushes.Gray:Brushes.White,cell,format);
             }
         }
         LayeredWindowBitmap.Apply(this,canvas);
@@ -267,8 +286,8 @@ internal sealed class LiveLayoutForm : Form
         int cell=(e.X-bar.X)/Cell;
         if (e.Button==MouseButtons.Right)
         {
-            if (inBar) piece=cell is >=0 and <4 ? (Piece)cell : null;
-            if (piece is {} hide && !hidden.Contains(hide) && hidden.Count<3)
+            if (inBar) piece=cell is >=0 and <5 ? (Piece)cell : null;
+            if (piece is {} hide && !hidden.Contains(hide) && hidden.Count<4)
             {
                 hidden.Add(hide);
                 selected=FrontFirst().First();
@@ -281,10 +300,10 @@ internal sealed class LiveLayoutForm : Form
         draggingBar=inBar;
         if (inBar && e.Y>=bar.Top+31)
         {
-            if (cell<4) { selected=(Piece)cell;hidden.Remove(selected); }
-            else if (cell==4) snap=!snap;
-            else if (cell==5) boxes[selected]=original[selected];
-            else DialogResult=cell==6?DialogResult.Cancel:DialogResult.OK;
+            if (cell<5) { selected=(Piece)cell;hidden.Remove(selected); }
+            else if (cell==5) snap=!snap;
+            else if (cell==6) boxes[selected]=original[selected];
+            else DialogResult=cell==7?DialogResult.Cancel:DialogResult.OK;
             dirty=true;
             return;
         }

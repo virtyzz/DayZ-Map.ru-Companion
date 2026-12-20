@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace CrosshairMarker;
@@ -20,6 +21,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
     private BattlePassSettings battlePassSettings;
     private bool battlePassScanInProgress;
     private EditorForm? editor;
+    private (IntPtr Handle, uint ProcessId, bool Visible, FormWindowState State)? focusReturn;
     private readonly TreasureCaptureStore treasureStore;
     private readonly TreasureCaptureService treasureCaptureService;
     private readonly TreasureMapBridge treasureMapBridge;
@@ -101,13 +103,32 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
             editor?.ApplyPerformancePlacement(placement);
         };
         performanceMonitor = new PerformanceHelperClient();
-        wheel.SaveMarker = (settings, index) =>
+        async Task<WheelOverviewTarget?> ReadOverviewAsync(RadialSettings settings, CompanionSession owner)
+        {
+            var overview = settings.UseOverviewProfile && editor is { IsDisposed: false } current
+                ? await current.ReadWheelTargetAsync(owner) : null;
+            if (!account.IsCurrent(owner)) throw new DayZCompanionException("Аккаунт изменился • повторите отправку");
+            return overview;
+        }
+        wheel.ResolveDestination = async settings =>
+        {
+            var owner = account.Session;
+            if (owner == null) return new("", "", "Нет аккаунта", null, "Войдите в Companion");
+            var overview = await ReadOverviewAsync(settings, owner);
+            var destinations = account.GetDestinations(owner.User.Id, includeOfflineMaps: false);
+            TreasureMapOption map;
+            try { map = PlayerPositionMapResolver.Resolve(destinations, performanceMonitor.Snapshot); }
+            catch (DayZCompanionException) { return new(owner.User.Id, "", "Карта не определена", null, "Проверьте сервер DayZ"); }
+            return WheelMarkerDelivery.Resolve(settings, destinations, map, overview);
+        };
+        wheel.SaveMarker = async (settings, index, displayed) =>
         {
             var owner = account.Session ?? throw new DayZCompanionException("Войдите в аккаунт Companion");
-            return WheelMarkerDelivery.SendAsync(settings, settings.Labels[index],
+            var overview = await ReadOverviewAsync(settings, owner);
+            return await WheelMarkerDelivery.SendAsync(settings, index,
                 account.GetDestinations(owner.User.Id, includeOfflineMaps: false),
                 playerPositionMapBridge.GetLatestPosition(), performanceMonitor.Snapshot,
-                batch => account.SendTreasuresAsync(owner, batch, batch.Coordinates, CancellationToken.None), settings.Colors[index]);
+                batch => account.SendTreasuresAsync(owner, batch, batch.Coordinates, CancellationToken.None), overview, displayed);
         };
         performanceMonitor.EnableRejected += _ =>
         {
@@ -181,6 +202,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         {
             OpenEditor(config.Interface.Home);
         }
+        else if (dayZSettings.MapOverlay.Enabled) OpenEditor(config.Interface.Home, hidden: true);
     }
 
     private void ToggleOverlay() => SetOverlayVisibility(!config.OverlayVisible);
@@ -239,7 +261,6 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         battlePassScanInProgress = true;
         var editorWasVisible = hideEditor && editor is { Visible: true };
         if (editorWasVisible) editor?.Hide();
-        battlePassOverlay.SuspendVisibility();
         try
         {
             await Task.Delay(editorWasVisible ? 350 : 120);
@@ -258,7 +279,6 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         finally
         {
             battlePassScanInProgress = false;
-            battlePassOverlay.ResumeVisibility();
             if (editorWasVisible && editor is { IsDisposed: false })
             {
                 editor.ApplyBattlePassState(battlePassSettings, battlePassStore.LoadSnapshot());
@@ -324,11 +344,10 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
     {
         var editorWasVisible = editor is { Visible: true };
         if (editorWasVisible) editor?.Hide();
-        battlePassOverlay.SuspendVisibility();
         try
         {
             await Task.Delay(editorWasVisible ? 350 : 120);
-            using var screenshot = battlePassTracker.CaptureCalibrationImage(battlePassSettings);
+            using var screenshot = await battlePassTracker.CaptureCalibrationImageAsync(battlePassSettings);
             using var form = new BattlePassCalibrationForm((Bitmap)screenshot.Clone(), battlePassSettings, section, page);
             form.Saved += SaveBattlePassSettings;
             form.ShowDialog();
@@ -340,7 +359,6 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         }
         finally
         {
-            battlePassOverlay.ResumeVisibility();
             if (editorWasVisible && editor is { IsDisposed: false })
             {
                 editor.Show();
@@ -349,22 +367,17 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         }
     }
 
-    private void PreviewBattlePassZones()
+    private async void PreviewBattlePassZones()
     {
-        battlePassOverlay.SuspendVisibility();
         try
         {
-            battlePassTracker.CreateZonesPreview(battlePassSettings);
+            await battlePassTracker.CreateZonesPreviewAsync(battlePassSettings);
             OpenBattlePassDebugScreenshot();
         }
         catch (Exception ex)
         {
             AppRuntimeLog.Error("Battle Pass zones preview failed", ex);
             MessageBox.Show(ex.Message, "Battle Pass", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
-        finally
-        {
-            battlePassOverlay.ResumeVisibility();
         }
     }
 
@@ -386,16 +399,22 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
     private void ApplyMeasurementSettings(bool allowElevation = false)
     {
         var effective = dayZSettings.Performance.Clone();
+        effective.Enabled |= dayZSettings.MapOverlay.Enabled;
         effective.Enabled |= dayZSettings.PlayerPositionTracking is { Enabled: true, Paused: false };
         performanceMonitor.Apply(effective, allowElevation);
     }
 
-    private void CaptureTreasure()
+    private async void CaptureTreasure()
     {
         // The frame must be captured while DayZ still owns the foreground.
         // Opening the editor first makes fullscreen DayZ show its pause menu
         // before the screen snapshot can be taken.
-        treasureCaptureService.CaptureAndQueue();
+        try { await treasureCaptureService.CaptureAndQueueAsync(); }
+        catch (Exception ex)
+        {
+            AppRuntimeLog.Error("Treasure capture failed", ex);
+            MessageBox.Show(ex.Message, "Клады", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     private bool arranging;
@@ -414,7 +433,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         try
         {
             using var layout = new LiveLayoutForm(area,game?.Handle ?? IntPtr.Zero,config.Clone(),battlePassSettings,
-                battlePassStore.LoadSnapshot(),battlePassStore.LoadManualTasks(),dayZSettings.Performance.Clone(),performanceMonitor.Snapshot,selected);
+                battlePassStore.LoadSnapshot(),battlePassStore.LoadManualTasks(),dayZSettings.Performance.Clone(),performanceMonitor.Snapshot,selected,dayZSettings.MapOverlay);
             battlePassOverlay.SuspendVisibility();
             try
             {
@@ -425,9 +444,9 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
                 wheel.Configure(paused);
                 hotkeys.UnregisterAll();
                 owner.Hide();
-                if (game != null) RaiseGameWindow(game.Handle);
+                if (game != null) SetForegroundWindow(game.Handle);
                 if (layout.ShowDialog() != DialogResult.OK) return;
-                layout.ApplyTo(config,battlePassSettings,dayZSettings.Performance);
+                layout.ApplyTo(config,battlePassSettings,dayZSettings.Performance,dayZSettings.MapOverlay);
                 if (layout.Changed(LiveLayoutForm.Piece.Aim) || layout.Changed(LiveLayoutForm.Piece.Wheel))
                 {
                     store.SaveAtomic(config);
@@ -435,7 +454,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
                     owner.ApplyExternalConfig(config);
                 }
                 if (layout.Changed(LiveLayoutForm.Piece.Tasks)) SaveBattlePassSettings(battlePassSettings);
-                if (layout.Changed(LiveLayoutForm.Piece.Metrics))
+                if (layout.Changed(LiveLayoutForm.Piece.Metrics) || layout.Changed(LiveLayoutForm.Piece.Map))
                 {
                     dayZSettingsStore.Save(dayZSettings);
                     owner.ApplyDayZState(dayZSettings,dayZCompanion.GetStatus(performanceMonitor.Snapshot.Server));
@@ -463,13 +482,54 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         finally { arranging = false; }
     }
 
-    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint="SetForegroundWindow")]
-    private static extern bool RaiseGameWindow(IntPtr handle);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr handle);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr handle, out uint processId);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr handle);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr handle);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr handle, int command);
 
-    private void OpenEditor(string tab)
+    private void ToggleCompanionFocus()
+    {
+        const int restore = 9; // SW_RESTORE preserves maximization after minimizing.
+        if (exitInProgress || arranging || battlePassScanInProgress || editor is { IsDisposed: false, Enabled: false }) return;
+        var foreground = GetForegroundWindow();
+        if (foreground == IntPtr.Zero) return;
+        var current = editor is { IsDisposed: false } ? editor : null;
+        if (current is { IsHandleCreated: true } && foreground == current.Handle)
+        {
+            if (focusReturn is not { } target) return;
+            GetWindowThreadProcessId(target.Handle, out var owner);
+            if (owner != target.ProcessId || !IsWindowVisible(target.Handle))
+            {
+                focusReturn = null;
+                return;
+            }
+            if (IsIconic(target.Handle)) ShowWindow(target.Handle, restore);
+            if (!SetForegroundWindow(target.Handle) && GetForegroundWindow() != target.Handle) return;
+            focusReturn = null;
+            if (!target.Visible) current.Hide();
+            if (current.WindowState != target.State) current.WindowState = target.State;
+            return;
+        }
+
+        GetWindowThreadProcessId(foreground, out var processId);
+        if (processId == 0 || processId == Environment.ProcessId) return;
+        focusReturn = (foreground, processId, current?.Visible == true, current?.WindowState ?? FormWindowState.Normal);
+        if (current == null) OpenEditor(config.Interface.Home);
+        else
+        {
+            if (!current.Visible) current.Show();
+            if (current.WindowState == FormWindowState.Minimized) ShowWindow(current.Handle, restore);
+            current.Activate();
+        }
+    }
+
+    private void OpenEditor(string tab, bool hidden = false)
     {
         if (editor is { IsDisposed: false })
         {
+            if (!editor.Visible) editor.Show();
             editor.OpenTab(tab);
             editor.Activate();
             return;
@@ -477,6 +537,13 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
 
         editor = new EditorForm(config, updateService, dayZSettings, dayZCompanion.GetStatus(performanceMonitor.Snapshot.Server), battlePassSettings, battlePassStore.LoadSnapshot(), treasureStore, treasureCaptureService, treasureMapBridge, playerPositionMapBridge, playerPositionCaptureService, tab, account, positionSync);
         editor.LiveLayoutRequested += EditLiveLayout;
+        editor.OverlayZoomChanged += zoom =>
+        {
+            dayZSettings.MapOverlay.KeepZoom = false;
+            dayZSettings.MapOverlay.CenteringZoom = zoom;
+            dayZSettingsStore.Save(dayZSettings);
+        };
+        editor.FormClosed += (_, _) => focusReturn = null;
         editor.WheelPreviewRequested += () => wheel.Preview(editor.Handle);
         editor.OverlayVisibilityChanged += SetOverlayVisibility;
         editor.ConfigChanged += nextConfig =>
@@ -591,7 +658,8 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         };
         editor.UpdateRequested += async () => await InstallUpdateAsync();
         editor.UpdateCancelRequested += () => { if (updateService.Progress.CanCancel) updateCancellation?.Cancel(); };
-        editor.Show();
+        if (hidden) _ = editor.InitializeEditorAsync();
+        else editor.Show();
     }
 
     private async Task CheckForUpdateAsync()
@@ -681,10 +749,19 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         RegisterHotkey(nameof(HotkeyBindings.OpacityDown), config.Hotkeys.OpacityDown, () => AdjustOpacity(-15), signatures);
         RegisterHotkey(nameof(HotkeyBindings.SizeUp), config.Hotkeys.SizeUp, () => AdjustSize(1), signatures);
         RegisterHotkey(nameof(HotkeyBindings.SizeDown), config.Hotkeys.SizeDown, () => AdjustSize(-1), signatures);
+        RegisterHotkey(nameof(HotkeyBindings.ToggleMapOverlay), config.Hotkeys.ToggleMapOverlay, () =>
+        {
+            dayZSettings.MapOverlay.Enabled = !dayZSettings.MapOverlay.Enabled;
+            dayZSettingsStore.Save(dayZSettings);
+            ApplyMeasurementSettings();
+            if (editor is null) OpenEditor(config.Interface.Home, hidden: true);
+            else editor.ApplyDayZState(dayZSettings, dayZCompanion.GetStatus(performanceMonitor.Snapshot.Server));
+        }, signatures);
         RegisterHotkey(nameof(HotkeyBindings.ToggleBattlePassOverlay), config.Hotkeys.ToggleBattlePassOverlay, ToggleBattlePassOverlay, signatures);
         RegisterHotkey(nameof(HotkeyBindings.ScanBattlePass), config.Hotkeys.ScanBattlePass, () => ScanBattlePass(), signatures);
         RegisterHotkey(nameof(HotkeyBindings.ToggleBattlePassDescriptions), config.Hotkeys.ToggleBattlePassDescriptions, ToggleBattlePassDescriptions, signatures);
         RegisterHotkey(nameof(HotkeyBindings.CaptureTreasure), config.Hotkeys.CaptureTreasure, CaptureTreasure, signatures);
+        RegisterHotkey(nameof(HotkeyBindings.ToggleCompanionFocus), config.Hotkeys.ToggleCompanionFocus, ToggleCompanionFocus, signatures);
     }
 
     private void ToggleBattlePassDescriptions()

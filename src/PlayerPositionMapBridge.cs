@@ -99,7 +99,7 @@ internal sealed class PlayerPositionMapBridge(Func<TreasureDestinationSession>? 
             if (map.Width > 0 && map.Height > 0 && (position.X < 0 || position.X > map.Width || position.Z < 0 || position.Z > map.Height)) throw new DayZCompanionException("Координаты вне выбранной карты.");
             pending = new PlayerPositionUpdate(destination.SessionId, settings.MapId, "", settings.TrackingId, settings.MarkerUid, new TreasureMarkerTemplate(settings.MarkerName, settings.IndicatorShape, settings.MarkerColor), position.X, position.Y, position.Z, position.MeasuredAt,
                 settings.CenterOnPlayer, settings.KeepZoom, settings.CenteringZoom, settings.ShowLabel, settings.MarkerSize, settings.LabelContent,
-                settings.Visibility, settings.ProfileIds.ToArray(), settings.IntervalSeconds, settings.AutoSelectMap, GetServerInfo(server), server?.ConnectionId);
+                settings.Visibility, settings.ProfileIds.ToArray(), settings.IntervalSeconds, settings.AutoSelectMap, GetServerInfo(server), server?.ConnectionId, position.PreciseUntil);
             latest = pending;
             feedback = localDestination is null ? "Обновление позиции ожидает карту."
                 : settings.Visibility == "private" ? "Позиция обновлена на этом ПК." : "Позиция ожидает отправки.";

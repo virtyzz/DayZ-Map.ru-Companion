@@ -4,6 +4,7 @@ namespace CrosshairMarker;
 
 internal sealed class HotkeyBindings
 {
+    public HotkeyBinding ToggleCompanionFocus { get; set; } = DefaultToggleCompanionFocus();
     public HotkeyBinding ToggleOverlay { get; set; } = DefaultToggleOverlay();
     public HotkeyBinding PreviousProfile { get; set; } = DefaultPreviousProfile();
     public HotkeyBinding NextProfile { get; set; } = DefaultNextProfile();
@@ -11,6 +12,9 @@ internal sealed class HotkeyBindings
     public HotkeyBinding OpacityDown { get; set; } = DefaultOpacityDown();
     public HotkeyBinding SizeUp { get; set; } = DefaultSizeUp();
     public HotkeyBinding SizeDown { get; set; } = DefaultSizeDown();
+    public HotkeyBinding ToggleMapOverlay { get; set; } = DefaultToggleMapOverlay();
+    public HotkeyBinding MapZoomIn { get; set; } = DefaultMapZoom(Keys.Add);
+    public HotkeyBinding MapZoomOut { get; set; } = DefaultMapZoom(Keys.Subtract);
     public HotkeyBinding ToggleBattlePassOverlay { get; set; } = DefaultToggleBattlePassOverlay();
     public HotkeyBinding ScanBattlePass { get; set; } = DefaultScanBattlePass();
     public HotkeyBinding EditBattlePassOverlay { get; set; } = DefaultEditBattlePassOverlay();
@@ -18,6 +22,7 @@ internal sealed class HotkeyBindings
     public HotkeyBinding CaptureTreasure { get; set; } = DefaultCaptureTreasure();
 
     public static HotkeyBindings Default() => new();
+    public static HotkeyBinding DefaultToggleCompanionFocus() => new(Keys.Space);
 
     public static HotkeyBinding DefaultToggleOverlay() => new(Keys.X);
     public static HotkeyBinding DefaultPreviousProfile() => new(Keys.Left);
@@ -26,6 +31,8 @@ internal sealed class HotkeyBindings
     public static HotkeyBinding DefaultOpacityDown() => new(Keys.Down);
     public static HotkeyBinding DefaultSizeUp() => new(Keys.PageUp);
     public static HotkeyBinding DefaultSizeDown() => new(Keys.PageDown);
+    public static HotkeyBinding DefaultToggleMapOverlay() => new(Keys.M);
+    private static HotkeyBinding DefaultMapZoom(Keys key) => new(key) { Control = false, Alt = false };
     public static HotkeyBinding DefaultToggleBattlePassOverlay() => new(Keys.F8);
     public static HotkeyBinding DefaultScanBattlePass() => new() { Enabled = false };
     public static HotkeyBinding DefaultEditBattlePassOverlay() => new(Keys.F10);
@@ -35,12 +42,16 @@ internal sealed class HotkeyBindings
     public void Normalize()
     {
         ToggleOverlay ??= DefaultToggleOverlay();
+        ToggleCompanionFocus ??= DefaultToggleCompanionFocus();
         PreviousProfile ??= DefaultPreviousProfile();
         NextProfile ??= DefaultNextProfile();
         OpacityUp ??= DefaultOpacityUp();
         OpacityDown ??= DefaultOpacityDown();
         SizeUp ??= DefaultSizeUp();
         SizeDown ??= DefaultSizeDown();
+        ToggleMapOverlay ??= DefaultToggleMapOverlay();
+        MapZoomIn ??= DefaultMapZoom(Keys.Add);
+        MapZoomOut ??= DefaultMapZoom(Keys.Subtract);
         ToggleBattlePassOverlay ??= DefaultToggleBattlePassOverlay();
         ScanBattlePass ??= DefaultScanBattlePass();
         EditBattlePassOverlay ??= DefaultEditBattlePassOverlay();
@@ -51,12 +62,16 @@ internal sealed class HotkeyBindings
     public HotkeyBindings Clone() => new()
     {
         ToggleOverlay = ToggleOverlay.Clone(),
+        ToggleCompanionFocus = ToggleCompanionFocus.Clone(),
         PreviousProfile = PreviousProfile.Clone(),
         NextProfile = NextProfile.Clone(),
         OpacityUp = OpacityUp.Clone(),
         OpacityDown = OpacityDown.Clone(),
         SizeUp = SizeUp.Clone(),
         SizeDown = SizeDown.Clone(),
+        ToggleMapOverlay = ToggleMapOverlay.Clone(),
+        MapZoomIn = MapZoomIn.Clone(),
+        MapZoomOut = MapZoomOut.Clone(),
         ToggleBattlePassOverlay = ToggleBattlePassOverlay.Clone(),
         ScanBattlePass = ScanBattlePass.Clone(),
         EditBattlePassOverlay = EditBattlePassOverlay.Clone(),
@@ -182,6 +197,8 @@ internal sealed class HotkeyBinding
         Keys.Up => "Вверх",
         Keys.Down => "Вниз",
         Keys.Snapshot => "PrintScreen",
+        Keys.Add => "Num +",
+        Keys.Subtract => "Num −",
         _ => key.ToString()
     };
 }

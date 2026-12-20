@@ -70,6 +70,128 @@ internal static class EditorRenderingTests
         if (failure is not null) throw new Exception("Editor maximization failed: " + failure.Message, failure);
     }
 
+    private static async Task CheckMapSessionAsync(Form form, CoreWebView2Environment environment)
+    {
+        var owner = new CompanionSession("fake", new("first", "Player", null));
+        var profile = EditorForm.MapProfileName(owner);
+        if (profile == EditorForm.MapProfileName(null) ||
+            profile == EditorForm.MapProfileName(owner with { User = new("second", "Player", null) }))
+            throw new Exception("Map profiles must be isolated by account.");
+        using var map = new WebView2 { Visible = false };
+        form.Controls.Add(map);
+        _ = map.Handle;
+        var options = environment.CreateCoreWebView2ControllerOptions();
+        options.ProfileName = profile;
+        await map.EnsureCoreWebView2Async(environment, options);
+        var core = map.CoreWebView2;
+        EditorForm.InstallMapCookies(core.CookieManager, new("fixture", "csrf"));
+        const string url = "https://dayz-map.ru/chernarus/";
+        var cookies = await core.CookieManager.GetCookiesAsync(url);
+        if (!cookies.Any(c => c.Name == "dayz_profiles_session" && c.IsSecure && c.IsHttpOnly))
+            throw new Exception("Missing private map cookie.");
+        using var script = typeof(EditorForm).Assembly.GetManifestResourceStream("DayZMapCompanion.SessionMapView")!;
+        using var reader = new StreamReader(script);
+        await core.AddScriptToExecuteOnDocumentCreatedAsync(await reader.ReadToEndAsync());
+        core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+        core.WebResourceRequested += (_, e) =>
+        {
+            const string page = """
+                <div class="container"><header>Bar</header><aside class="sidebar" style="position:fixed;top:99px">Panel</aside>
+                  <div class="map-container"><div id="map"><div class="leaflet-pane">Tiles</div></div></div>
+                </div>
+                <script>window.dayzMap = { map: { getZoom: () => 4, getCenter: () => [1,2], setView() {}, invalidateSize() {},
+                  getContainer: () => document.querySelector("#map") } };</script>
+                <div id="accountWidget"><button id="accountWidgetButton">Sign in</button>
+                <button class="account-widget__logout">Sign out</button>
+                <button class="account-widget__discord-notify">Discord</button>
+                <button class="account-widget__email-link">Link email</button>
+                <button class="account-widget__email-notify">Notify</button></div>
+                <div class="login-provider-overlay"><button data-login-provider>Login</button><button data-email-login>Email</button></div>
+                <div class="login-provider-overlay"><form class="login-email-form"><input name="email"></form></div>
+                """;
+            e.Response = environment.CreateWebResourceResponse(new MemoryStream(System.Text.Encoding.UTF8.GetBytes(page)),
+                200, "OK", "Content-Type: text/html; charset=utf-8");
+        };
+        var loaded = new TaskCompletionSource<bool>();
+        var redirected = new TaskCompletionSource<bool>();
+        core.NavigationStarting += (_, e) =>
+        {
+            if (e.Uri == url) return;
+            e.Cancel = true;
+            redirected.TrySetResult(e.Uri == "https://dayz-map.ru/companion-account");
+        };
+        core.NavigationCompleted += (_, e) => loaded.TrySetResult(e.IsSuccess);
+        core.Navigate(url);
+        if (!await loaded.Task.WaitAsync(TimeSpan.FromSeconds(10)) || await core.ExecuteScriptAsync("""
+            document.cookie === 'dayz_profiles_csrf=csrf' &&
+            [...document.querySelectorAll('#accountWidget button,.login-email-form')].every(b => b.getClientRects().length > 0) &&
+            getComputedStyle(document.querySelector('[data-email-login]')).display === 'none'
+            """) != "true") throw new Exception("Embedded map cookie or account controls failed.");
+        if (await core.ExecuteScriptAsync("""
+            (() => {
+              const manager = window.dayzMap.profilesManager = { currentProfile: "alias", profilesData: { profiles: {
+                alias: {storage:"server",serverId:"cloud"}, second: {storage:"server"}, local: {storage:"local"}
+              }}};
+              const read = window.DayZCompanionWheelTarget;
+              if (read().MapId !== "cherno" || read().ProfileId !== "cloud") return false;
+              manager.currentProfile = "second";
+              if (read().ProfileId !== "second") return false;
+              manager.currentProfile = "local";
+              return read().ProfileId === null;
+            })()
+            """) != "true") throw new Exception("Wheel did not follow the current cloud profile");
+        using (var overlay = new MapOverlayForm { Opacity = 0.5 })
+        {
+            overlay.Controls.Add(map);
+            map.Bounds = overlay.ClientRectangle;
+            map.Visible = true;
+            overlay.Show();
+            if (await core.ExecuteScriptAsync("""
+                window.DayZCompanionMapOverlay(true) &&
+                ["header","aside"].every(s => !document.querySelector(s).getClientRects().length) &&
+                document.querySelector(".leaflet-pane").getClientRects().length > 0 &&
+                document.querySelector("#map").clientWidth === innerWidth &&
+                document.querySelector("#map").clientHeight === innerHeight
+                """) != "true") throw new Exception("Map overlay panels or viewport");
+            map.Visible = false;
+            form.Controls.Add(map);
+            map.Width = 1100;
+            map.Visible = true;
+            if (await core.ExecuteScriptAsync("""
+                window.DayZCompanionMapOverlay(false) &&
+                ["header","aside"].every(s => document.querySelector(s).getClientRects().length)
+                """) != "true") throw new Exception("Map controls did not return");
+            if (await core.ExecuteScriptAsync("""
+                (() => {
+                    const container = document.querySelector("#map");
+                    container.style.setProperty("--map-tools-top", "432px");
+                    const sidebar = document.querySelector(".sidebar");
+                    sidebar.dispatchEvent(new TransitionEvent("transitionend", { bubbles:true, propertyName:"transform" }));
+                    return parseFloat(container.style.getPropertyValue("--map-tools-top")) ===
+                        Math.max(0, sidebar.getBoundingClientRect().top - container.getBoundingClientRect().top);
+                })()
+                """) != "true") throw new Exception("Map tools stuck at the mobile sidebar offset");
+        }
+        if (EditorForm.DiscordNotificationUrl("123") != "https://discord.com/oauth2/authorize?client_id=123&integration_type=1&scope=applications.commands" ||
+            EditorForm.DiscordNotificationUrl("123&scope=other") != null)
+            throw new Exception("Invalid Discord notification URL");
+        var opened = new List<string>();
+        core.NewWindowRequested += (_, e) =>
+        {
+            e.Handled = true;
+            if (e.IsUserInitiated) opened.Add(e.Uri);
+        };
+        foreach (var action in new[] { "discord-notify", "logout" })
+            await core.CallDevToolsProtocolMethodAsync("Runtime.evaluate", JsonSerializer.Serialize(new
+            {
+                expression = $"document.querySelector('.account-widget__{action}').click()", userGesture = true
+            }));
+        if (!opened.SequenceEqual(new[] { "https://dayz-map.ru/companion-discord-notify", "https://dayz-map.ru/companion-logout" }))
+            throw new Exception("Unexpected map account actions: " + string.Join(", ", opened));
+        await core.ExecuteScriptAsync("document.getElementById('accountWidgetButton').click()");
+        if (!await redirected.Task.WaitAsync(TimeSpan.FromSeconds(5))) throw new Exception("Unexpected sign-in URL.");
+    }
+
     public static void AllTabsRender()
     {
         Exception? failure = null;
@@ -85,6 +207,9 @@ internal static class EditorRenderingTests
                     var data = Path.Combine(Path.GetTempPath(), "companion-editor-test-" + Guid.NewGuid().ToString("N"));
                     var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: data);
                     await web.EnsureCoreWebView2Async(environment);
+                    await CheckMapSessionAsync(form, environment);
+                    if ((await web.CoreWebView2.CookieManager.GetCookiesAsync("https://dayz-map.ru/")).Count != 0)
+                        throw new Exception("Map cookies leaked to the editor.");
                     var loaded = new TaskCompletionSource<bool>();
                     web.CoreWebView2.NavigationCompleted += (_, e) => loaded.TrySetResult(e.IsSuccess);
                     var html = (string)typeof(EditorForm).GetMethod("GetEditorHtml", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null)!;
@@ -127,7 +252,7 @@ internal static class EditorRenderingTests
                         settings.PlayerPositionTracking.MapId = connected ? "cherno" : "";
                         var payload = new
                         {
-                            config, version = "0.10.0", defaults = CrosshairProfile.Default(), wheelDefaults = RadialSettings.Defaults(), openTab = connected ? "player-position" : null,
+                            config, version = "0.11.0", defaults = CrosshairProfile.Default(), wheelDefaults = RadialSettings.Defaults(), openTab = connected ? "player-position" : null,
                             dayZ = new { settings, status = new DayZCompanionStatus("Fixture", null, null, false, null, [], "", false, "", []) },
                             performance = new PerformanceSnapshot(), performanceDefaults = new PerformanceSettings(),
                             battlePass = new { settings = battlePassSettings, snapshot = new BattlePassSnapshot(), manualTasks = Array.Empty<object>() },
@@ -143,6 +268,8 @@ internal static class EditorRenderingTests
                         var script = "(() => { try { window.DayZMapCompanion.receiveState(" + JsonSerializer.Serialize(payload, jsonOptions) + ");" + """
                             if (document.getElementById("editor").dataset.page !== (state.openTab || "overview"))
                                 throw new Error("Incorrect initial editor tab");
+                            if (document.querySelector("#nav-toggle").getAttribute("aria-expanded") === "false")
+                                document.querySelector("#nav-toggle").click();
                             expandedSettings.clear();
                             const navTabs = navigation.flatMap(item => item.tab ? [item.tab[0]] : item.tabs.map(tab => tab[0]));
                             if(navTabs.includes("image") || navigation.find(item=>item.id==="application").tabs.length!==4)
@@ -165,13 +292,19 @@ internal static class EditorRenderingTests
                                 if(activeTab!==main)throw new Error("Settings back failed "+main);
                             }
                             const result = [];
-                            actions.search();
+                            const search = document.querySelector('.footnote [data-ui="search"]');
+                            if (!search.querySelector("span").getBoundingClientRect().width) throw new Error("Missing expanded search label");
+                            document.querySelector("#nav-toggle").click();
+                            if (!search.querySelector("svg").getBoundingClientRect().width || search.getBoundingClientRect().bottom > innerHeight)
+                                throw new Error("Missing collapsed menu search icon");
+                            search.click();
                             const input = document.querySelector("dialog input");
                             input.value = 'прозрачность точки';
                             input.dispatchEvent(new Event('input'));
                             document.querySelector("dialog section button").click();
                             if (activeTab !== "crosshair" || !document.querySelector('[data-settings-disclosure="crosshair-dot"]').open)
                                 throw new Error("Search did not reveal the slider");
+                            document.querySelector("#nav-toggle").click();
                             const oldLength = profile().Length;
                             updateProfile(p=>p.Length=57);
                             actions.undo();
@@ -192,7 +325,11 @@ internal static class EditorRenderingTests
                             window.DayZMapCompanion.openTab('treasures');
                             document.querySelector('[data-keys="treasures"]').click();
                             if (activeTab !== 'hotkeys' || !document.querySelector('[data-settings-disclosure="keys-treasures"]').open
-                                || document.querySelectorAll('[data-hotkey]').length !== 12
+                                || document.querySelectorAll('[data-hotkey]').length !== 16
+                                || document.querySelector('[data-hotkey="MapZoomIn"]')?.textContent !== 'Num +'
+                                || document.querySelector('[data-hotkey="MapZoomOut"]')?.textContent !== 'Num −'
+                                || document.querySelector('[data-hotkey="ToggleCompanionFocus"]')?.textContent !== 'Ctrl+Alt+Space'
+                                || !document.querySelector('[data-hotkey="ToggleMapOverlay"]')
                                 || !document.querySelector('[data-hotkey="Wheel"]'))
                                 throw new Error('Hotkey navigation or action inventory failed');
                             document.querySelector('[data-hotkey="Wheel"]').click();
@@ -228,34 +365,49 @@ internal static class EditorRenderingTests
                                     throw new Error("Invalid wheel highlight for sector "+slice.dataset.slice);
                             }
                             document.querySelector('[data-slice="3"]').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
-                            const slot = document.querySelector('#wheel-name');
-                            slot.click();
+                            const typeField = document.querySelector('#wheel-type');
+                            typeField.click();
                             const menu = document.getElementById("wheel-labels");
-                            const r = menu.getBoundingClientRect(), field = slot.getBoundingClientRect();
+                            const r = menu.getBoundingClientRect(), field = typeField.getBoundingClientRect();
                             if (!r.width || Math.abs(r.left-field.left)>1 || Math.abs(r.width-field.width)>1)
                                 throw new Error("Sector menu alignment");
-                            const option = menu.children[1];
+                            const option = menu.querySelector('[data-type="triangle"]');
                             if (menu.querySelectorAll("use").length !== menu.children.length ||
                                 option.querySelector("use").getAttribute("href") !== "#triangle" ||
                                 [...menu.querySelectorAll("use")].some(use=>!document.getElementById(use.getAttribute("href").slice(1))))
                                 throw new Error("Missing wheel icons");
                             option.querySelector("svg").dispatchEvent(new MouseEvent("click",{bubbles:true}));
-                            if (!menu.hidden || state.config.Wheel.Labels[3] !== option.textContent)
-                                throw new Error("Sector option not applied");
+                            if (!menu.hidden || state.config.Wheel.Types[3] !== "triangle" || state.config.Wheel.Labels[3] !== "Сбор")
+                                throw new Error("Type selection changed label");
+                            const slot = document.querySelector('#wheel-name');
                             slot.value = 'Новая база';
                             slot.dispatchEvent(new Event('change'));
-                            if (state.config.Wheel.Labels[3] !== slot.value) throw new Error('Wheel editor failed');
+                            if (state.config.Wheel.Labels[3] !== slot.value || state.config.Wheel.Types[3] !== "triangle")
+                                throw new Error('Wheel editor failed');
                             const changeWheel = (query, value) => {
                                 const control = document.querySelector(query);
                                 control.value = value;
                                 control.dispatchEvent(new Event('change'));
                             };
                             changeWheel('#wheel-color','#3355ff');
+                            const picker = document.querySelector('#wheel-type');
+                            picker.value = 'Вода';
+                            picker.dispatchEvent(new Event('input'));
+                            document.querySelector('#wheel-labels [data-type="water"]').click();
+                            if (state.config.Wheel.Types[3] !== "water" || state.config.Wheel.Labels[3] !== "Новая база" ||
+                                document.querySelectorAll('.dial-icon')[3].getAttribute('href') !== '#water')
+                                throw new Error('Incorrect wheel symbol after type change');
                             if(state.config.Wheel.Colors[3] !== '#3355ff'||document.querySelectorAll('.dial-icon').length!==8)
                                 throw new Error('Wheel color');
                             changeWheel('[data-wheel-mode]', 'keys');
                             if (state.treasures.destination) {
                                 changeWheel('[data-wheel-profile]', 'profile');
+                                changeWheel('[data-wheel-target]', 'overview');
+                                if (!state.config.Wheel.UseOverviewProfile || document.querySelector('[data-wheel-profile]'))
+                                    throw new Error('Overview wheel mode failed');
+                                changeWheel('[data-wheel-target]', 'maps');
+                                if (state.config.Wheel.UseOverviewProfile || document.querySelector('[data-wheel-profile]').value !== 'profile')
+                                    throw new Error('Wheel profile selection not restored');
                                 if (state.config.Wheel.Profiles[state.treasures.destination.SessionId + ':cherno'] !== 'profile')
                                     throw new Error('Wheel destination lost');
                             }
@@ -263,10 +415,12 @@ internal static class EditorRenderingTests
                             changeWheel('#wheel-name', 'Вода');
                             if (state.config.Wheel.Labels[2] !== 'Вода') throw new Error('Sector edit lost');
                             document.querySelector('[data-wheel-reset]').click();
-                            if (state.config.Wheel.Mode !== 'keys' || state.config.Wheel.Labels.join() !== state.wheelDefaults.join())
+                            if (state.config.Wheel.Mode !== 'keys' || state.config.Wheel.Labels.join() !== state.wheelDefaults.join() ||
+                                state.config.Wheel.Types[3] !== "flag" || state.config.Wheel.Colors[3] !== null)
                                 throw new Error('Wheel reset failed');
                             document.querySelector('[data-ui="undo"] svg').dispatchEvent(new MouseEvent("click",{bubbles:true}));
-                            if (state.config.Wheel.Labels[2] !== 'Вода') throw new Error('Wheel undo failed');
+                            if (state.config.Wheel.Labels[2] !== 'Вода' || state.config.Wheel.Types[3] !== "water" ||
+                                state.config.Wheel.Colors[3] !== '#3355ff') throw new Error('Wheel undo failed');
                             document.querySelector('[data-ui="redo"]').click();
                             if (state.config.Wheel.Labels.join() !== state.wheelDefaults.join()) throw new Error('Wheel redo failed');
                             window.DayZMapCompanion.openTab('task-settings');
@@ -352,6 +506,15 @@ internal static class EditorRenderingTests
                                 || !document.querySelector('[data-account-action="discord"]'))
                                 throw new Error('Both sign-in methods must be available on the account tab');
                             window.DayZMapCompanion.openTab('overview');
+                            if (!document.querySelector('.session-bar [data-ui="arrange:map"]'))
+                                throw new Error('Overview layout button missing');
+                            if (!document.querySelector('[data-map-overlay]')) throw new Error('Missing map toggle');
+                            document.querySelector('.session-bar [data-ui="mapSettings"] svg').dispatchEvent(new MouseEvent("click",{bubbles:true}));
+                            if (activeTab !== "general" || !document.querySelector('[data-map-settings].flash [data-map-overlay]'))
+                                throw new Error('Map settings shortcut did not reveal the correct block');
+                            if (document.querySelector('[data-map-opacity]')?.value !== '50' ||
+                                !document.querySelector('[data-ui="arrange:map"]')) throw new Error('Missing map settings');
+                            window.DayZMapCompanion.openTab('overview');
                             const map = document.querySelector('[data-session-map]');
                             if (map?.dataset.map !== 'cherno' || map.getBoundingClientRect().width < 250)
                                 throw new Error('The overview did not reserve space for the embedded map');
@@ -368,7 +531,10 @@ internal static class EditorRenderingTests
                                 throw new Error('Live session data did not update the overview');
                             const fileStatus = state.dayZ.status;
                             state.dayZ.status = { ...fileStatus, FileWritable: true, PrivateMarkersPath: "PrivateMarkers.json" };
-                            for (const tab of ["overview", "dayz"]) {
+                            if (document.querySelector('[data-command="exportSessionMarkers"], [data-command="importSessionMarkers"], [data-session-markers]'))
+                                throw new Error("Overview should leave file actions to marker sync");
+                            {
+                                const tab = "dayz";
                                 window.DayZMapCompanion.openTab(tab);
                                 const exportButton = document.querySelector('[data-command="exportSessionMarkers"]');
                                 const importButton = document.querySelector('[data-command="importSessionMarkers"]');
@@ -543,20 +709,20 @@ internal static class EditorRenderingTests
                           window.DayZMapCompanion.openTab('general');
                           document.querySelector('[data-ui="layout"]').click();
                           const modal=document.querySelector('.hud-layout');
-                          if(!modal.open||modal.querySelectorAll('[data-piece]').length!==4)return false;
+                          if(!modal.open||modal.querySelectorAll('[data-piece]').length!==5)return false;
                           const board=modal.querySelector(".hud-board");
                           board.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowRight",bubbles:true}));
                           if(modal.querySelector('[data-prop=x]').value!=="1")return false;
                           modal.querySelector('[data-show=wheel]').click();
                           if(!modal.querySelector('[data-piece=wheel]').hidden)return false;
-                          for(const id of ["aim","wheel","fps","tasks"]){
+                          for(const id of ["aim","wheel","map","fps","tasks"]){
                             modal.querySelector('[data-part="'+id+'"]').click();
                             const input=modal.querySelector('[data-prop=x]');
                             input.value=75;input.dispatchEvent(new Event('change',{bubbles:true}));
                           }
                           modal.querySelector('[data-apply]').click();
                           return state.config.AimOffsetX===75&&state.config.Wheel.OffsetX===75&&
-                            state.dayZ.settings.Performance.Left===75&&state.battlePass.settings.Left===75;
+                            state.dayZ.settings.MapOverlay.Left===75&&state.dayZ.settings.Performance.Left===75&&state.battlePass.settings.Left===75;
                         })()
                         """);
                     if(layoutOk!="true") throw new Exception("Unified overlay layout failed");
@@ -635,7 +801,8 @@ internal static class EditorRenderingTests
                     if (Environment.GetEnvironmentVariable("COMPANION_UI_PREVIEW") is { } output)
                     {
                         Directory.CreateDirectory(output);
-                        using (var wheel = WheelRenderer.Render(440, config.Wheel, 1, false))
+                        using (var wheel = WheelRenderer.Render(440, config.Wheel, 1, false,
+                            destination: new("owner", "cherno", "Черноруссия", "squad", "Основной отряд")))
                         using (var aim = CrosshairRenderer.RenderBitmap(new System.Drawing.Size(160,160), config.CurrentProfile))
                         using (var fps = PerformanceOverlayRenderer.Render(new System.Drawing.Size(265,42), settings.Performance, new PerformanceSnapshot(Fps:124,Ping:42)))
                         {
@@ -659,7 +826,7 @@ internal static class EditorRenderingTests
                             if (page == "account")
                                 await web.CoreWebView2.ExecuteScriptAsync("[state.account,state.treasures.destination]=window.mockSession");
                             await web.CoreWebView2.ExecuteScriptAsync(page == "wheel-menu"
-                                ? "window.DayZMapCompanion.openTab('wheel'); document.querySelector('#wheel-name').click()"
+                                ? "window.DayZMapCompanion.openTab('wheel'); document.querySelector('#wheel-type').click()"
                                 : $"window.DayZMapCompanion.openTab('{page}')");
                             if (page == "task-settings" || page == "position-settings")
                                 await web.CoreWebView2.ExecuteScriptAsync("document.querySelector('#editor details').open=true");
@@ -734,29 +901,54 @@ internal static class EditorRenderingTests
                                 state.dayZ.status = { ...fileStatus, FileWritable: true, PrivateMarkersPath: "PrivateMarkers.json",
                                     MarkerServer: server, SessionMarkers: Array.from({ length: 80 }, (_, i) => ({ Name: "Метка " + i, X: i, Z: i * 2 })) };
                                 window.DayZMapCompanion.receivePerformance({ Server: server, MapName: "Chernarus", Fps: 72, Ping: 58 }, "Выйдите с сервера DayZ.");
+                                const toggle = document.querySelector("#nav-toggle");
+                                if (toggle.getAttribute("aria-expanded") === "true") toggle.click();
                                 const editor = get("#editor"), bar = get(".session-bar");
-                                const map = get(".session-map"), side = get(".session-side"), footer = get(".session-footer");
-                                const caption = get(".window-caption"), list = document.querySelector("[data-session-markers]");
-                                const lastRow = list.lastElementChild;
-                                const visibleRows = Math.floor(list.clientHeight / lastRow.getBoundingClientRect().height);
-                                const enoughRows = window.innerWidth < 1900 || window.innerHeight < 1000 || visibleRows >= 8;
-                                const buttons = [...document.querySelectorAll(".session-marker-actions button")].map(button => button.getBoundingClientRect());
-                                list.scrollTop = list.scrollHeight;
-                                const listScrolls = list.scrollTop > 0 && list.clientHeight > 0
-                                    && lastRow.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom + 1;
-                                const footerStaysVisible = footer.bottom <= editor.bottom
-                                    && footer.top === get(".session-footer").top && map.top === get(".session-map").top;
-                                const editorFits = document.getElementById("editor").scrollHeight <= document.getElementById("editor").clientHeight + 1
-                                    && editor.top >= caption.bottom && list.getBoundingClientRect().top >= caption.bottom;
-                                const ok = editor.right - bar.right < 38 && Math.abs(bar.right - side.right) < 2
-                                    && Math.abs(map.top - side.top) < 2 && Math.abs(map.bottom - side.bottom) < 2
-                                    && map.width > side.width && map.bottom <= footer.top
-                                    && Math.abs(buttons[0].width - buttons[1].width) < 2
-                                    && Math.abs(buttons[0].top - buttons[1].top) < 2
-                                    && listScrolls && footerStaysVisible && editorFits && enoughRows;
+                                const map = get(".session-map"), footer = get(".session-footer");
+                                const rail = get(".sidebar");
+                                const labeled = [...document.querySelectorAll("#nav button")].every(b => b.title && b.getAttribute("aria-label") === b.title);
+                                const fits = editor.top >= get(".window-caption").bottom && bar.bottom <= map.top
+                                    && map.bottom <= footer.top && footer.bottom <= editor.bottom + 1
+                                    && map.height > editor.height * .65 && map.width > editor.width - 24;
+                                toggle.click();
+                                const expanded = get(".sidebar").width > rail.width && get(".session-map").width < map.width;
+                                toggle.click();
+                                const restored = get(".session-map").width === map.width;
+                                const popup = document.querySelector("#nav-flyout");
+                                const trigger = document.querySelector('[data-nav-group="markers"]');
+                                trigger.click();
+                                const group = popup.querySelector('[data-tab="dayz"]');
+                                const rect = get("#nav-flyout");
+                                const accessible = popup.matches(":popover-open") && rect.left >= rail.right
+                                    && rect.bottom <= innerHeight && get(".sidebar").width === rail.width
+                                    && get(".session-map").width === map.width && JSON.parse(lastMapPlacement).flyout?.width > 0
+                                    && document.activeElement === group;
+                                group?.click();
+                                if (popup.matches(":popover-open") || JSON.parse(lastMapPlacement).flyout)
+                                    throw new Error("Navigation popup did not close on selection");
+                                const settings = document.querySelector('[data-nav-group="application"]');
+                                settings.click();
+                                if (get("#nav-flyout").bottom > innerHeight || popup.querySelectorAll("button").length !== 4)
+                                    throw new Error("Settings popup does not fit");
+                                document.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape"}));
+                                if (popup.matches(":popover-open") || document.activeElement !== settings)
+                                    throw new Error("Escape did not restore navigation focus");
+                                settings.click();
+                                settings.click();
+                                if (popup.matches(":popover-open")) throw new Error("Repeated click did not close popup");
+                                const compact = activeTab === "dayz" && get(".sidebar").width === rail.width
+                                    && !document.querySelector(".nav-children") && document.querySelector('[data-nav-group="markers"].current') !== null;
+                                document.querySelector('#nav [data-tab="performance"]').click();
+                                const staysCompact = activeTab === "performance" && get(".sidebar").width === rail.width;
+                                toggle.click();
+                                document.querySelector('#nav [data-tab="overview"]').click();
+                                const staysExpanded = get(".sidebar").width > rail.width;
+                                toggle.click();
+                                const ok = fits && labeled && expanded && restored && accessible && compact && staysCompact
+                                    && staysExpanded && rail.width <= 56 && get(".sidebar").width === rail.width;
                                 window.DayZMapCompanion.receivePerformance({ Server: "" }, null);
                                 state.dayZ.status = fileStatus;
-                                return { ok, listScrolls, footerStaysVisible, editorFits, visibleRows, width: window.innerWidth, remainingSpace: editor.right - bar.right };
+                                return { ok, fits, labeled, expanded, restored, accessible, compact, staysCompact, staysExpanded, rail, map, editor };
                             })()
                             """);
                         using var report = JsonDocument.Parse(layoutResult);
@@ -804,7 +996,7 @@ internal static class EditorRenderingTests
                             window.DayZMapCompanion.receivePerformance({ Server: server, MapName: "Chernarus" });
                             const menu = document.getElementById("session-marker-popover");
                             const opened = () => menu.matches(":popover-open");
-                            for (const [tab, action] of [["overview", "coordinates"], ["dayz", "name"]]) {
+                            for (const [tab, action] of [["dayz", "coordinates"], ["dayz", "name"]]) {
                                 window.DayZMapCompanion.openTab(tab);
                                 const trigger = document.querySelector("[data-session-marker-menu]");
                                 trigger.click();

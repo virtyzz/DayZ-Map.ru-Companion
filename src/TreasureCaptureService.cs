@@ -16,9 +16,9 @@ internal sealed class TreasureCaptureService
     public bool Processing { get; private set; }
     public int Queued { get; private set; }
 
-    public void CaptureAndQueue()
+    public async Task CaptureAndQueueAsync()
     {
-        var capture = CaptureImage();
+        var capture = await CaptureImageAsync();
         if (capture is null) return;
         var captures = store.Load();
         captures.Insert(0, capture);
@@ -82,23 +82,35 @@ internal sealed class TreasureCaptureService
 
     public async Task<TreasureCapture?> CaptureAsync(CancellationToken cancellationToken = default)
     {
-        var capture = CaptureImage();
+        var capture = await CaptureImageAsync(cancellationToken);
         if (capture is null) return null;
         await RecognizeCaptureAsync(capture, cancellationToken);
         return capture;
     }
 
-    public TreasureCapture? CaptureImage()
+    private bool selecting;
+
+    private async Task<TreasureCapture?> CaptureImageAsync(CancellationToken token = default)
     {
-        var screenBounds = SystemInformation.VirtualScreen;
-        using var screen = Capture(screenBounds);
-        var region = ScreenRegionSelector.SelectRegion(screen);
-        if (!region.HasValue) return null;
+        if (selecting) return null;
+        selecting = true;
+        try
+        {
+            var screenBounds = SystemInformation.VirtualScreen;
+            using var screen = await OcrScreenshot.CaptureAsync(screenBounds, token);
+            var region = ScreenRegionSelector.SelectRegion(screen);
+            return region.HasValue ? SaveSelection(screen, screenBounds, region.Value) : null;
+        }
+        finally { selecting = false; }
+    }
+
+    private TreasureCapture? SaveSelection(Bitmap screen, Rectangle screenBounds, Rectangle region)
+    {
         var capture = new TreasureCapture { Status = TreasureRecognitionStatus.Queued };
         var imagePath = store.CreateImagePath(capture.Id);
         try
         {
-            var selection = Rectangle.Intersect(screenBounds, region.Value);
+            var selection = Rectangle.Intersect(screenBounds, region);
             if (selection.Width == 0 || selection.Height == 0) return null;
             var source = new Rectangle(selection.Left - screenBounds.Left, selection.Top - screenBounds.Top, selection.Width, selection.Height);
             using var image = screen.Clone(source, PixelFormat.Format32bppArgb);
@@ -155,14 +167,6 @@ internal sealed class TreasureCaptureService
             return new TreasureOcrResult(text, values[0], values[1], TreasureRecognitionStatus.Recognized, "Найдена пара чисел.");
         }
         return new TreasureOcrResult(text, null, null, TreasureRecognitionStatus.Ambiguous, "Координаты не распознаны однозначно.");
-    }
-
-    private static Bitmap Capture(Rectangle bounds)
-    {
-        var image = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
-        using var graphics = Graphics.FromImage(image);
-        graphics.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size);
-        return image;
     }
 
     private static Bitmap Prepare(Bitmap source)

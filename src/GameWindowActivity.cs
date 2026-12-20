@@ -66,7 +66,7 @@ internal static class GameWindowActivity
     }
 
     private static bool IsGameOverlay(Control? control) => control is
-        OverlayForm { BoundToGame: true } or BattlePassOverlayForm { BoundToGame: true } or PerformanceOverlayForm { BoundToGame: true };
+        MapOverlayForm or OverlayForm { BoundToGame: true } or BattlePassOverlayForm { BoundToGame: true } or PerformanceOverlayForm { BoundToGame: true };
 
     public static bool IsTopmost(IntPtr window) => (GetWindowLongPtr(window, -20).ToInt64() & 8) != 0;
 

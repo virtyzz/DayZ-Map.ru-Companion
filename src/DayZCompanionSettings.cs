@@ -13,6 +13,7 @@ internal sealed class DayZCompanionSettings
     public int BackupMaxAgeDays { get; set; } = 90;
     public EditorWindowBounds? EditorWindowBounds { get; set; }
     public PlayerPositionTrackingSettings PlayerPositionTracking { get; set; } = new();
+    public MapOverlaySettings MapOverlay { get; set; } = new();
     public PerformanceSettings Performance { get; set; } = new();
 
     public void Normalize()
@@ -22,6 +23,8 @@ internal sealed class DayZCompanionSettings
         EditorWindowBounds?.Normalize();
         PlayerPositionTracking ??= new PlayerPositionTrackingSettings();
         PlayerPositionTracking.Normalize();
+        MapOverlay ??= new();
+        MapOverlay.Normalize();
         Performance ??= new PerformanceSettings();
         Performance.Normalize();
         if (!string.IsNullOrWhiteSpace(PrivateMarkersPath))
@@ -44,6 +47,7 @@ internal sealed class DayZCompanionSettings
         BackupMaxAgeDays = source.BackupMaxAgeDays;
         EditorWindowBounds = source.EditorWindowBounds?.Clone();
         PlayerPositionTracking = source.PlayerPositionTracking?.Clone() ?? new PlayerPositionTrackingSettings();
+        MapOverlay = source.MapOverlay is null ? new() : source.MapOverlay with { };
         Performance = source.Performance?.Clone() ?? new PerformanceSettings();
         Normalize();
     }

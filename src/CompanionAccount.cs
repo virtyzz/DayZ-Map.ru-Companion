@@ -12,6 +12,8 @@ namespace CrosshairMarker;
 
 internal sealed record CompanionUser(string Id, string DisplayName, string? Email);
 internal sealed record CompanionSession(string Token, CompanionUser User);
+internal sealed record CompanionWebTicket(string Ticket, string? DiscordClientId);
+internal sealed record CompanionMapCookies(string Session, string Csrf, string? DiscordClientId = null);
 internal sealed record CompanionDestinations(CompanionUser User, List<TreasureMapOption> Maps, List<TreasureProfileOption> Profiles);
 internal sealed record CompanionEmailChallenge(string Challenge, int ExpiresIn);
 internal sealed record CompanionDiscordStart(string Url);
@@ -166,6 +168,29 @@ internal sealed class CompanionAccount : IDisposable
             connectionError = failure;
         }
         Changed?.Invoke();
+    }
+
+    public async Task<CompanionMapCookies> CreateMapSessionAsync(CompanionSession owner, CancellationToken token)
+    {
+        var issued = await SendAsync<CompanionWebTicket>(HttpMethod.Post, "companion/auth/web-ticket", null, owner, token);
+        if (!IsCurrent(owner)) throw new DayZCompanionException("Сеанс Companion изменился.");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(8));
+        using var request = new HttpRequestMessage(HttpMethod.Post, "companion/auth/web-session");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Ticket", issued.Ticket);
+        // An expired single-use ticket must never sign the device out.
+        using var response = await http.SendAsync(request, deadline.Token);
+        response.EnsureSuccessStatusCode();
+        if (response.Headers.TryGetValues("Set-Cookie", out var headers))
+        {
+            var jar = new CookieContainer();
+            foreach (var header in headers) jar.SetCookies(http.BaseAddress!, header);
+            var cookies = jar.GetCookies(http.BaseAddress!);
+            if (cookies["dayz_profiles_session"] is { HttpOnly: true, Secure: true, Value.Length: > 0 } sessionCookie &&
+                cookies["dayz_profiles_csrf"] is { Secure: true, Value.Length: > 0 } csrf)
+                return new(sessionCookie.Value, csrf.Value, issued.DiscordClientId);
+        }
+        throw new DayZCompanionException("Сервер не подтвердил вход на карту.");
     }
 
     public async Task SignOutAsync(CompanionSession owner, CancellationToken token)

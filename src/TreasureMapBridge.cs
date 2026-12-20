@@ -9,8 +9,8 @@ internal sealed record TreasureMarkerTemplate(string Name, string Type, string C
 internal sealed record DayZPrivateMarker(int Type, int Uid, string Name, string Icon, List<double> Position, int CurrentSubgroup, int ColorA, int ColorR, int ColorG, int ColorB, string CreatorSteamID, double CircleRadius, int CircleColorA, int CircleColorR, int CircleColorG, int CircleColorB, int CircleStriked, int CircleLayer, int ShowAllPlayerNametags);
 internal sealed record TreasurePendingMarker(string CaptureId, DayZPrivateMarker Marker);
 internal sealed record TreasureMapBatch(string SessionId, string MapId, string ProfileId, TreasureMarkerTemplate Template, List<TreasureCoordinate> Coordinates, List<TreasurePendingMarker> Markers);
-internal sealed record TreasureCoordinate(string CaptureId, int X, int Z,
-    [property: JsonPropertyName("height"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Height = null);
+internal sealed record TreasureCoordinate(string CaptureId, double X, double Z,
+    [property: JsonPropertyName("height"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? Height = null);
 internal sealed record TreasureDeliveryOutcome(string CaptureId, string Result, string Message);
 
 internal sealed class TreasureMapBridge
@@ -135,7 +135,7 @@ internal sealed class TreasureMapBridge
         var usedUids = new HashSet<int>();
         return coordinates.Select(coordinate =>
         {
-            var marker = new DayZPrivateMarker(5, CreateUid(coordinate.CaptureId, usedUids), template.Name, GetIconPath(template.Type), [coordinate.X, 0.0, coordinate.Z], 0, 255, color.R, color.G, color.B, "", 0.0, 255, 255, 255, 255, 0, -1, 0);
+            var marker = new DayZPrivateMarker(5, CreateUid(coordinate.CaptureId, usedUids), template.Name, GetIconPath(template.Type), [coordinate.X, coordinate.Height ?? 0.0, coordinate.Z], 0, 255, color.R, color.G, color.B, "", 0.0, 255, 255, 255, 255, 0, -1, 0);
             return new TreasurePendingMarker(coordinate.CaptureId, marker);
         }).ToList();
     }

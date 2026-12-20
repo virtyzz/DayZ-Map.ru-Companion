@@ -34,9 +34,9 @@ internal sealed class PlayerPositionTrackingSettings
     public bool RegionRelativeToWindow { get; set; }
     public string TrackingId { get; set; } = Guid.NewGuid().ToString("N");
     public string MarkerUid { get; set; } = Guid.NewGuid().ToString("N");
-    public int? LastX { get; set; }
-    public int? LastY { get; set; }
-    public int? LastZ { get; set; }
+    public double? LastX { get; set; }
+    public double? LastY { get; set; }
+    public double? LastZ { get; set; }
     public DateTimeOffset? LastSentAt { get; set; }
     public int ConsecutiveErrors { get; set; }
     public string LastError { get; set; } = "";
@@ -158,12 +158,13 @@ internal static class PlayerPositionIndicatorShapes
     }
 }
 
-internal sealed record PlayerPosition(int X, int Y, int Z, DateTimeOffset MeasuredAt);
+internal sealed record PlayerPosition(double X, double Y, double Z, DateTimeOffset MeasuredAt, DateTimeOffset? PreciseUntil = null);
 internal sealed record PlayerPositionPublication(string MapId, string Visibility, string[] ProfileIds);
 internal sealed record PlayerPositionServerInfo(string Name, string Address, string MapName);
 internal sealed record PlayerPositionOcrResult(string RawText, PlayerPosition? Position, string Message);
 internal sealed record PlayerPositionDiagnostics(DateTimeOffset CapturedAt, string RawText, string Message, bool Recognized, string SourceImagePath, string ProcessedImagePath);
-internal sealed record PlayerPositionUpdate(string SessionId, string MapId, string ProfileId, string TrackingId, string MarkerUid, TreasureMarkerTemplate Template, int X, int Y, int Z, DateTimeOffset MeasuredAt,
+internal sealed record PlayerPositionUpdate(string SessionId, string MapId, string ProfileId, string TrackingId, string MarkerUid, TreasureMarkerTemplate Template, double X, double Y, double Z, DateTimeOffset MeasuredAt,
     bool CenterOnPlayer = false, bool KeepZoom = true, int CenteringZoom = 8, bool ShowLabel = true, int MarkerSize = 32, string LabelContent = "name",
     string Visibility = "private", string[]? ProfileIds = null, double IntervalSeconds = PlayerPositionTrackingSettings.DefaultIntervalSeconds, bool AutoSelectMap = true,
-    PlayerPositionServerInfo? Server = null, Guid? ConnectionId = null);
+    PlayerPositionServerInfo? Server = null, Guid? ConnectionId = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] DateTimeOffset? PreciseUntil = null);

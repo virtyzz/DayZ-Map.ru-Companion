@@ -1,5 +1,5 @@
 .sidebar {grid-template-rows:auto minmax(0,1fr) auto;gap:8px}
-.sidebar .brand {padding-block:calc(var(--caption-space) + 10px) 13px}
+
 .nav .nav-group-toggle span {visibility:visible!important}
 .nav .nav-children {border-left:1px solid var(--line);margin-left:21px}
 .nav .nav-children button {padding-left:16px}
@@ -17,7 +17,6 @@
 .pill.attention {color:var(--text);font-weight:600}
 .pill.active-label {color:var(--accent)}
 #editor .compact-metrics strong {color:var(--text)}
-.session-footer b {color:var(--text)}
 .warn {color:#ffd17a!important}
 .bad,.hotkey-warning {color:#ff8790!important}
 .overlay-controls {display:grid;gap:10px}
@@ -32,15 +31,6 @@
 #editor [hidden],dialog:not([open]) {display:none!important}
 #editor .compact-metrics {grid-template-columns:repeat(auto-fit,minmax(125px,1fr))}
 #editor .compact-metrics strong,.version {font-size:28px;font-weight:680;line-height:1.25}
-.session-footer {gap:8px;align-items:center}
-.session-footer b {font-size:21px}
-.session-side {grid-template-rows:auto minmax(155px,1fr);overflow:auto}
-.session-card .cluster {gap:5px}
-.session-card .action {padding:4px 8px;font-size:12px;min-height:26px}
-#editor .session-coordinates {margin:0}
-#editor .session-coordinate b {font-size:21px;color:var(--text)}
-#editor .session-card {padding:12px;gap:7px}
-#editor .session-grid {grid-template-rows:minmax(380px,1fr)}
 .wheel-grid {display:grid;grid-template-columns: minmax(285px,1.3fr) minmax(180px,1fr);gap:18px;align-items:center}
 .dial {position:relative;aspect-ratio:1;width:min(100%,390px);margin:auto}
 .dial-icon {pointer-events:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
@@ -74,12 +64,9 @@ dialog button {text-align:left}
 #editor .treasure-list-item span:first-child {grid-area:1 / 2 / 3 / 3;align-self:center;font-size:12px;color:var(--muted)}
 #editor .treasure-list-item .pill {order:-1}
 #editor .marker-line {display:grid;grid-template-columns:1fr auto auto;gap:15px;padding:7px;border-bottom:1px solid var(--soft);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-@media(max-width:800px){.wheel-grid {grid-template-columns:1fr}.session h1 {font-size:24px}}
-@media(max-height:780px){.nav button {min-height:32px;padding-block:6px}.layout:not(.with-crosshair-preview) .section.session{gap:9px}.session h1{font-size:25px}}
+@media(max-width:800px){.wheel-grid {grid-template-columns:1fr}}
+@media(max-height:780px){.nav button {min-height:32px;padding-block:6px}}
 
-#editor .session-card:first-child {display:grid}
-#editor .session-card h2 {font-size:19px}
-#editor .session-coordinate {display:flex;align-items:center;gap:12px;padding:7px 10px}
 #editor .treasure-list-item .pill {justify-self:start}
 #editor input[type="text"],dialog input[type="text"] {border:1px solid var(--line);border-radius:6px;padding:7px 10px;color:var(--text);background:var(--bg);min-width:0;max-width:100%}
 #editor .key-binding kbd {margin:0 3px}
@@ -93,7 +80,6 @@ dialog button {text-align:left}
 #editor .dial text {user-select:none}
 #editor [data-player-position-last] {font-size:19px;font-weight:650;font-variant-numeric:tabular-nums}
 #editor .field:has([data-position-enabled]) .compact-value:first-child {font-weight:600}
-#editor .session-card .cluster {margin:1px 0}
 #editor .compact-settings .section-tools {align-items:start}
 
 
@@ -111,7 +97,8 @@ dialog button {text-align:left}
 
 
 .sector-picker {position:relative;min-width:0}
-#editor #wheel-name {width:100%;padding-inline:36px}
+#editor #wheel-name {width:100%;min-width:0}
+#editor #wheel-type {width:100%;padding-inline:36px}
 .sector-icon {position:absolute;left:10px;top:50%;transform:translateY(-50%);display:flex;pointer-events:none;color:var(--muted)}
 .sector-picker button {position:absolute;inset:1px 1px 1px auto;width:34px;background:transparent;border:none;color:var(--muted);cursor:pointer}
 #wheel-labels {position:absolute;z-index:5;inset:calc(100% + 4px) 0 auto;padding:4px;background:var(--surface);border:1px solid var(--line);border-radius:7px;box-shadow:0 6px 16px #0006;overflow-y:auto}
@@ -195,3 +182,36 @@ dialog.hud-layout {width:96vw;height:90vh;max-width:96vw;max-height:90vh;grid-te
 #editor .field-help + :is(input,select) {margin-left:0}
 #editor .field-help:is(:hover,:focus)::after {content:attr(aria-label);position:absolute;right:-8px;bottom:calc(100% + 6px);z-index:10;width:220px;padding:8px 11px;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:7px;box-shadow:0 6px 16px #0006;font:400 13px/1.4 "Segoe UI";pointer-events:none}
 
+
+.layout.nav-collapsed {--sidebar-width:54px}
+.sidebar .nav-toggle {display:grid;place-items:center;min-height:36px;width:36px;padding:0;flex:none;color:var(--accent)}
+.nav-collapsed :is(.brand strong,.nav-label,.footnote span,.nav-group-toggle span),
+.layout:not(.nav-collapsed) .footnote .icon {display:none}
+.nav-collapsed .footnote {padding:6px;gap:0}
+.nav-collapsed .footnote .action {display:grid;place-items:center;min-width:0;min-height:40px;padding:0}
+.sidebar .brand {margin-inline:8px;padding:calc(var(--caption-space) + 6px) 0 7px;gap:6px;font-size:15px}
+.nav-collapsed .brand {justify-content:center}
+.nav-collapsed .nav button {justify-content:center;gap:0;padding:0 3px 0 0;font-size:0;min-height:clamp(38px,6vh,52px)}
+.nav-collapsed .nav-group-toggle::before {
+  content:"";position:absolute;right:7px;top:50%;width:6px;height:6px;
+  border:solid var(--muted);border-width:1.5px 1.5px 0 0;transform:translateY(-50%) rotate(45deg);
+}
+.nav-collapsed .nav-group-toggle:is(:hover,:focus-visible,.current,[aria-expanded="true"])::before {border-color:var(--accent)}
+.nav-collapsed .nav-group-toggle[aria-expanded="true"] {background:var(--accent-bg);color:var(--accent)}
+#nav-flyout {
+  position:fixed;inset:auto;margin:0;padding:5px;width:232px;
+  color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:8px;
+  box-shadow:0 6px 20px #0005;
+}
+#nav-flyout strong {
+  display:block;margin:0 4px 5px;padding:8px 6px 10px;border-bottom:1px solid var(--line);
+  color:var(--accent);font-size:12px;line-height:16px;letter-spacing:1.2px;text-transform:uppercase;
+}
+#nav-flyout button {
+  display:block;width:100%;padding:9px 10px;text-align:left;color:inherit;
+  background:transparent;border:0;border-radius:5px;font-size:15px;cursor:pointer;
+}
+#nav-flyout button:is(:hover,:focus-visible) {background:var(--raised)}
+#nav-flyout button.active {color:var(--accent);background:var(--accent-bg)}
+.nav-collapsed .nav .icon {width:22px;height:22px}
+.nav-collapsed .nav [data-new]::after {position:absolute;right:6px;top:6px}

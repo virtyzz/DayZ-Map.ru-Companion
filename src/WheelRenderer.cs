@@ -18,15 +18,16 @@ internal static class WheelRenderer
 
     private static void DrawIcon(Graphics graphics, RadialSettings settings, int index, float x, float y)
     {
-        var marker = WheelMarkerDelivery.MarkerFor(settings.Labels[index]);
+        var marker = settings.MarkerAt(index);
         int column = Array.IndexOf(MapMarkerType.All, marker);
-        var color = ColorTranslator.FromHtml(settings.Colors[index] ?? "#EDF2F5");
+        var color = ColorTranslator.FromHtml(settings.Colors[index] ?? marker.Color);
         using var tint = new ImageAttributes();
         tint.SetColorMatrix(new ColorMatrix { Matrix00 = color.R / 255f, Matrix11 = color.G / 255f, Matrix22 = color.B / 255f });
         graphics.DrawImage(Icons, new Rectangle((int)x - 15, (int)y - 15, 30, 30), column * 64, 0, 64, 64, GraphicsUnit.Pixel, tint);
     }
 
-    internal static Bitmap Render(int size, RadialSettings settings, int selected, bool notice, string message = "", bool preview = false, bool layout = false)
+    internal static Bitmap Render(int size, RadialSettings settings, int selected, bool notice, string message = "", bool preview = false, bool layout = false,
+        WheelDestination? destination = null)
     {
         var bitmap = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
         using var g = Graphics.FromImage(bitmap);
@@ -76,14 +77,24 @@ internal static class WheelRenderer
         if (layout) return bitmap;
         g.FillEllipse(dark, 128, 128, 184, 184);
         g.DrawEllipse(line, 128, 128, 184, 184);
-        Label((preview ? "ПРОСМОТР · " : "") + settings.Binding.DisplayText, small, gold, 220, 182, 152);
+        Label((preview ? "ПРОСМОТР · " : "") + settings.Binding.DisplayText, small, gold, 220, destination == null ? 182 : 159, destination == null ? 152 : 122);
         format.FormatFlags = 0;
         Label(selected < 0 ? settings.Mode switch
         {
             "keys" => "Цифры 1–8", "scroll" => "Прокрутите колесо",
             "focus" => "Наведите курсор", _ => "Сдвиньте мышь"
-        } : settings.Labels[selected], text, Brushes.White, 220, 220, 158, 54);
-        Label("Esc • отмена", small, Brushes.LightGray, 220, 258, 135);
+        } : settings.Labels[selected], text, Brushes.White, 220, destination == null ? 220 : 189, 154, 40);
+        if (destination != null)
+        {
+            using var divider = new Pen(Color.FromArgb(95, 160, 173, 190));
+            g.DrawLine(divider, 172, 212, 268, 212);
+            format.FormatFlags = StringFormatFlags.NoWrap;
+            Label(destination.MapName, small, Brushes.LightGray, 220, 226, 164);
+            format.FormatFlags = StringFormatFlags.LineLimit;
+            Label(destination.Description, destination.ProfileId == null ? small : text,
+                destination.ProfileId == null ? gold : Brushes.Turquoise, 220, 251, 144, 38);
+        }
+        Label("Esc • отмена", small, Brushes.LightGray, 220, destination == null ? 258 : 282, 116);
         return bitmap;
     }
 }

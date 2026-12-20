@@ -7,8 +7,63 @@ using CrosshairMarker;
 
 internal static class OverlayWindowTests
 {
+    public static void OcrCoordinates()
+    {
+        using var frame = new CapturedWindowImage(new Bitmap(200, 80), new Rectangle(-250, 10, 200, 80), DateTimeOffset.Now);
+        using (var graphics = Graphics.FromImage(frame.Image)) graphics.Clear(Color.Lime);
+        using var image = OcrScreenshot.PlaceFrame(frame, new Rectangle(-300, -10, 300, 120));
+        if (image.Size != new Size(300, 120) || image.GetPixel(49, 20).G != 0 ||
+            image.GetPixel(50, 20).G != 255 || image.GetPixel(249, 99).G != 255 || image.GetPixel(250, 99).G != 0)
+            throw new Exception("Window capture shifted saved OCR zones");
+    }
+
+    public static void OcrUnderMap() => RunOnSta(() =>
+    {
+        using var game = new System.Windows.Forms.Form { ClientSize = new Size(320, 200), BackColor = Color.Lime, TopMost = true };
+        game.Show();
+        game.Refresh();
+        var state = GameWindowActivity.GetVisibleWindowState(game.Handle) ?? throw new Exception("Missing test window");
+        using var sample = new Bitmap(1, 1);
+        Color ReadPixel()
+        {
+            using var graphics = Graphics.FromImage(sample);
+            graphics.CopyFromScreen(state.ClientBounds.Left + 120, state.ClientBounds.Top + 80, 0, 0, sample.Size);
+            return sample.GetPixel(0, 0);
+        }
+        PumpUntil(() => ReadPixel() is { G: > 230, R: < 20 });
+        using var map = new MapOverlayForm { Bounds = state.ClientBounds, BackColor = Color.Red, TopMost = true, Opacity = 0.99 };
+        map.Show();
+        map.Refresh();
+        PumpUntil(() => ReadPixel() is { R: > 230, G: < 20 });
+        using var desktop = OcrScreenshot.CaptureDesktop(state.ClientBounds);
+        if (!map.Visible || desktop.GetPixel(120, 80).G < 200) throw new Exception($"Desktop fallback failed: {desktop.GetPixel(120, 80)}, visible={map.Visible}");
+        PumpUntil(() => ReadPixel() is { R: > 230, G: < 20 });
+        var capture = WindowGraphicsCapture.CaptureAsync(state, null, CancellationToken.None);
+        PumpUntil(() => capture.IsCompleted);
+        using var frame = capture.GetAwaiter().GetResult();
+        using var image = OcrScreenshot.PlaceFrame(frame, state.ClientBounds);
+        if (!map.Visible || image.GetPixel(120, 80).G < 200) throw new Exception("Map obscured game pixels");
+    }, "OCR capture failed");
+
     public static void LiveLayout() => RunOnSta(() =>
     {
+        var map = new MapOverlaySettings();
+        if (!map.CenterOnPlayer || !map.KeepZoom || map.CenteringZoom != 8) throw new Exception("Overlay camera defaults");
+        var saved = new DayZCompanionSettings { MapOverlay = new() { KeepZoom = false, CenteringZoom = 15 } };
+        var restored = System.Text.Json.JsonSerializer.Deserialize<DayZCompanionSettings>(System.Text.Json.JsonSerializer.Serialize(saved))!;
+        restored.Normalize();
+        if (restored.MapOverlay.CenteringZoom != 12 || restored.MapOverlay.KeepZoom ||
+            restored.PlayerPositionTracking.CenterOnPlayer || !restored.PlayerPositionTracking.KeepZoom)
+            throw new Exception("Overlay zoom or overview independence");
+        if (map.Enabled || map.Opacity != 50) throw new Exception("Map defaults");
+        map.Left = int.MaxValue;
+        map.Opacity = 0;
+        map.Normalize();
+        if (map.Opacity != 10 || map.GetBounds(new Rectangle(-600,30,600,300)) != new Rectangle(-480,30,480,300))
+            throw new Exception("Map bounds");
+        if (EditorForm.GameMapAddress(new(Server: "fixture", MapName: "Deer Isle")) != "https://dayz-map.ru/deer-isle/" ||
+            EditorForm.GameMapAddress(new(Server: "fixture", MapName: "unknown")) != null)
+            throw new Exception("Map selection");
         Size size = new(1100, 680);
         Rectangle corner = new(740, 0, 360, 410);
         var resized = LiveLayoutForm.Adjust(Piece.Tasks,corner,Edge.Right|Edge.Bottom,100,60,size,false);
@@ -65,12 +120,15 @@ internal static class OverlayWindowTests
         var copy = config.Clone();
         copy.Wheel.Profiles["user:cherno"] = "dest";
         copy.Wheel.Labels[0] = "Дом";
+        copy.Wheel.Types[1] = "water";
         copy.Wheel.Colors[0] = "#1188FF";
         copy.Wheel.Binding = new HotkeyBinding(System.Windows.Forms.Keys.H) { Control = false, Alt = true };
         copy.AimScale = 140;
         copy.Wheel.Diameter = 512;
         var restored = System.Text.Json.JsonSerializer.Deserialize<AppConfig>(System.Text.Json.JsonSerializer.Serialize(copy))!;
         restored.Normalize();
+        if (config.Wheel.Types[1] != "triangle" || restored.Wheel.MarkerAt(1).Id != "water" ||
+            restored.Wheel.MarkerAt(0).Id != "water") throw new Exception("Name and type are not independent");
         if (config.Wheel.Colors[0] != null || restored.Wheel.Colors[0] != "#1188FF" || restored.Wheel.Binding.DisplayText != "Alt+H"
             || restored.AimScale != 140 || restored.Wheel.Diameter != 512) throw new Exception("Wheel style and shortcut persistence");
         var legacy = System.Text.Json.JsonSerializer.Deserialize<RadialSettings>("""{"Key":9}""")!;
@@ -106,7 +164,7 @@ internal static class OverlayWindowTests
             () => GameWindowActivity.GetVisibleWindowState(owner.Handle));
         var deliveries = 0;
         string? submitted = null;
-        wheel.SaveMarker = (settings, index) => { deliveries++; submitted = settings.Labels[index]; return Task.FromResult("OK"); };
+        wheel.SaveMarker = (settings, index, _) => { deliveries++; submitted = settings.Labels[index]; return Task.FromResult("OK"); };
         owner.Show();
         owner.Activate();
         PumpUntil(() => GetActiveWindow() == owner.Handle);

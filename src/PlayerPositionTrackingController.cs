@@ -48,6 +48,7 @@ internal sealed class PlayerPositionTrackingController : IDisposable
         using var frames = new PlayerPositionHudFrames();
         (string Server, Guid? ConnectionId, TreasureMapOption Map, GameWindowState Window, Rectangle Region)? lastSource = null;
         PlayerPosition? lastPosition = null;
+        var clipboard = new LbPositionClipboard();
         PlayerPosition? unconfirmed = null;
         Task<PlayerPositionOcrResult>? recognition = null;
         var generation = 0;
@@ -70,12 +71,14 @@ internal sealed class PlayerPositionTrackingController : IDisposable
                     var server = getServer?.Invoke() ?? new PerformanceSnapshot();
                     var map = PlayerPositionMapResolver.Resolve(session, server);
                     settings.SelectMap(map.Id);
+                    var clipboardChanged = clipboard.Poll();
                     var (window, captured) = await capture.CaptureCoordinatesAsync(settings, token);
                     using var frame = captured;
                     var source = (server.Server, server.ConnectionId, map, window,
                         settings.GetScreenRectangle(new Rectangle(Point.Empty, window.ClientBounds.Size)));
                     if (source != lastSource)
                     {
+                        if (lastSource != null) clipboard = new LbPositionClipboard();
                         lastSource = source;
                         lastPosition = unconfirmed = null;
                         frames.Reset();
@@ -110,7 +113,9 @@ internal sealed class PlayerPositionTrackingController : IDisposable
                                     position = null;
                                 }
 
+                                if (position is not null) position = clipboard.Resolve(position, map, DateTimeOffset.UtcNow);
                                 if (position is not null && (lastPosition is null || !SameCoordinates(lastPosition, position)
+                                    || position.PreciseUntil != lastPosition.PreciseUntil
                                     || position.MeasuredAt - lastPosition.MeasuredAt >= TimeSpan.FromSeconds(settings.IntervalSeconds)
                                     || settings.ConsecutiveErrors > 0))
                                 {
@@ -145,6 +150,7 @@ internal sealed class PlayerPositionTrackingController : IDisposable
                     var period = settings.ConsecutiveErrors > 0 && unconfirmed is null
                         ? TimeSpan.FromSeconds(interval) : samplePeriod;
                     if (timer.Period != period) timer.Period = period;
+                    if (clipboardChanged) frames.Reset();
                     frames.Observe(frame, TimeSpan.FromSeconds(interval), unconfirmed?.MeasuredAt, takeOwnership: true);
                     if (recognition is null && frames.TakePending() is { } pending)
                     {

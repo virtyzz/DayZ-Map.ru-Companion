@@ -39,10 +39,13 @@ internal sealed partial class EditorForm : Form
     private bool captionMaximized;
     private WebView2? sessionMapView;
     private Task? sessionMapInitialization;
+    private CompanionSession? sessionMapOwner;
+    private bool sessionMapLoginFailed;
     private string? sessionMapAddress;
     private string? requestedSessionMap;
     private bool sessionMapLoaded;
     private PlayerPositionUpdate? displayedSessionPosition;
+    private SessionMapPositionFeed? mapPositionFeed;
     private readonly System.Windows.Forms.Timer dayZStatusTimer = new() { Interval = 2500 };
     private AppConfig config;
     private DayZCompanionSettings dayZSettings;
@@ -120,11 +123,9 @@ internal sealed partial class EditorForm : Form
         webView.Dock = DockStyle.Fill;
         Controls.Add(webView);
 
-        Shown += async (_, _) =>
-        {
-            await InitializeWebViewAsync();
-            dayZStatusTimer.Start();
-        };
+        Shown += async (_, _) => await InitializeEditorAsync();
+        mapTimer.Tick += async (_, _) => await RefreshGameMapAsync();
+        mapOverlay.VisibleChanged += MapOverlayVisibilityChanged;
         FormClosed += (_, _) =>
         {
             if (account is not null) account.Changed -= OnAccountChanged;
@@ -132,6 +133,11 @@ internal sealed partial class EditorForm : Form
             editorLifetime.Cancel();
             editorLifetime.Dispose();
             updateService.ProgressChanged -= OnUpdateProgressChanged;
+            mapPositionFeed?.Dispose();
+            mapTimer.Dispose();
+            mapOverlay.VisibleChanged -= MapOverlayVisibilityChanged;
+            mapZoomKeys?.Dispose();
+            mapOverlay.Dispose();
             dayZStatusTimer.Stop();
             dayZStatusTimer.Dispose();
             var savedBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
@@ -260,7 +266,7 @@ internal sealed partial class EditorForm : Form
         Hide();
         try
         {
-            treasureCaptureService.CaptureAndQueue();
+            await treasureCaptureService.CaptureAndQueueAsync();
         }
         finally
         {
@@ -326,6 +332,8 @@ internal sealed partial class EditorForm : Form
                     break;
                 case "ready":
                     webReady = true;
+                    dayZStatusTimer.Start();
+                    mapTimer.Start();
                     var shouldRefreshUpdates = pendingTab == "updates";
                     await SendCaptionStateAsync();
                     await SendStateAsync();
@@ -364,7 +372,8 @@ internal sealed partial class EditorForm : Form
                     await HandleCommandAsync(root.GetProperty("name").GetString());
                     break;
                 case "sessionMap":
-                    await PlaceSessionMapAsync(root);
+                    overviewPlacement = root.Clone();
+                    if (!inGameMap) await PlaceSessionMapAsync(overviewPlacement);
                     break;
                 case "copySessionMarker":
                     await CopySessionMarkerAsync(root);
@@ -410,11 +419,24 @@ internal sealed partial class EditorForm : Form
         _ => null
     };
 
-    private async Task PlaceSessionMapAsync(JsonElement placement)
+    internal async Task<WheelOverviewTarget?> ReadWheelTargetAsync(CompanionSession owner)
     {
-        var map = GetString(placement, "map");
-        var address = SessionMapAddress(map);
-        var bounds = Rectangle.Intersect(webView.ClientRectangle, new Rectangle(
+        if (!sessionMapLoaded || !ReferenceEquals(sessionMapOwner, owner) ||
+            sessionMapView?.CoreWebView2 is not { } core || core.Source != sessionMapAddress) return null;
+        var address = sessionMapAddress;
+        var json = await core.ExecuteScriptAsync("window.DayZCompanionWheelTarget?.()").WaitAsync(TimeSpan.FromSeconds(2));
+        if (IsDisposed || !sessionMapLoaded || !ReferenceEquals(sessionMapOwner, owner) ||
+            sessionMapView?.CoreWebView2 != core || core.Source != address || sessionMapAddress != address) return null;
+        var target = JsonSerializer.Deserialize<WheelOverviewTarget>(json);
+        return target != null && SessionMapAddress(target.MapId) == address ? target : null;
+    }
+
+    private async Task PlaceSessionMapAsync(JsonElement placement, string? gameAddress = null)
+    {
+        bool overlay = gameAddress != null;
+        bool hasPlacement = placement.ValueKind == JsonValueKind.Object;
+        var address = gameAddress ?? (hasPlacement ? SessionMapAddress(GetString(placement, "map")) : null);
+        var bounds = overlay ? mapOverlay.ClientRectangle : !hasPlacement ? Rectangle.Empty : Rectangle.Intersect(webView.ClientRectangle, new Rectangle(
             placement.GetProperty("left").GetInt32(), placement.GetProperty("top").GetInt32(),
             placement.GetProperty("width").GetInt32(), placement.GetProperty("height").GetInt32()));
         if (address is null || bounds.Width < 80 || bounds.Height < 80)
@@ -424,12 +446,39 @@ internal sealed partial class EditorForm : Form
             return;
         }
 
+        var owner = account?.Session;
+        ResetMapIfAccountChanged(owner);
         requestedSessionMap = address;
+        if (sessionMapLoginFailed)
+        {
+            await ReportSessionMapFailureAsync();
+            return;
+        }
+        sessionMapOwner = owner;
         var view = sessionMapView ??= CreateSessionMapView();
+        var parent = overlay ? (Form)mapOverlay : this;
+        if (view.Parent != parent)
+        {
+            view.Visible = false;
+            parent.Controls.Add(view);
+            view.BringToFront();
+        }
         view.Bounds = bounds;
+        // The site occupies a sibling HWND above the editor. Expose just the
+        // flyout's rectangle for drawing and hit testing without resizing the site.
+        if (!overlay && placement.TryGetProperty("flyout", out var flyout))
+        {
+            var region = new Region(view.ClientRectangle);
+            region.Exclude(new Rectangle(
+                flyout.GetProperty("left").GetInt32() - bounds.Left,
+                flyout.GetProperty("top").GetInt32() - bounds.Top,
+                flyout.GetProperty("width").GetInt32(), flyout.GetProperty("height").GetInt32()));
+            view.Region = region;
+        }
+        else view.Region = null;
         try
         {
-            await (sessionMapInitialization ??= InitializeSessionMapAsync(view));
+            await (sessionMapInitialization ??= InitializeSessionMapAsync(view, sessionMapOwner));
         }
         catch (Exception ex)
         {
@@ -437,13 +486,16 @@ internal sealed partial class EditorForm : Form
             view.Dispose();
             sessionMapView = null;
             sessionMapInitialization = null;
-            AppRuntimeLog.Error("Embedded DayZ-Map failed to start", ex);
+            sessionMapLoginFailed = sessionMapOwner is not null;
+            if (!sessionMapLoginFailed) AppRuntimeLog.Error("Embedded DayZ-Map failed to start", ex);
             if (requestedSessionMap == address) await ReportSessionMapFailureAsync();
             return;
         }
-        if (IsDisposed || view.IsDisposed || requestedSessionMap != address) return;
+        if (IsDisposed || view.IsDisposed || overlay != inGameMap || requestedSessionMap != address ||
+            !ReferenceEquals(sessionMapOwner, account?.Session)) return;
         if (sessionMapAddress != address)
         {
+            sessionMapLoaded = false;
             sessionMapAddress = address;
             view.Visible = false;
             view.CoreWebView2.Navigate(address);
@@ -458,31 +510,146 @@ internal sealed partial class EditorForm : Form
     private WebView2 CreateSessionMapView()
     {
         var view = new WebView2 { Visible = false, DefaultBackgroundColor = BackColor, TabStop = true };
+        view.VisibleChanged += (_, _) =>
+        {
+            if (!ReferenceEquals(view, sessionMapView)) return;
+            mapPositionFeed?.Dispose();
+            mapPositionFeed = null;
+            if (!view.Visible || IsDisposed || Disposing || editorLifetime.IsCancellationRequested) return;
+            mapPositionFeed = new SessionMapPositionFeed(playerPositionMapBridge, action => BeginInvoke(action),
+                () => UpdateSessionMapPositionAsync());
+            mapPositionFeed.Request();
+        };
         Controls.Add(view);
         _ = view.Handle;
         view.BringToFront();
         return view;
     }
 
-    private async Task InitializeSessionMapAsync(WebView2 view)
+    private bool ResetMapIfAccountChanged(CompanionSession? owner)
+    {
+        if (ReferenceEquals(sessionMapOwner, owner)) return false;
+        mapOverlay.Hide();
+        mapPositionFeed?.Dispose();
+        mapPositionFeed = null;
+        sessionMapView?.Dispose();
+        sessionMapView = null;
+        sessionMapInitialization = null;
+        sessionMapOwner = owner;
+        sessionMapAddress = null;
+        sessionMapLoaded = false;
+        sessionMapLoginFailed = false;
+        retryMapAfter = default;
+        displayedSessionPosition = null;
+        return true;
+    }
+
+    internal static string MapProfileName(CompanionSession? owner) => owner is null ? "MapGuest" :
+        "Map" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(owner.User.Id)))[..32];
+
+    internal static void InstallMapCookies(CoreWebView2CookieManager manager, CompanionMapCookies cookies)
+    {
+        SetCookie("dayz_profiles_session", cookies.Session, true);
+        SetCookie("dayz_profiles_csrf", cookies.Csrf, false);
+
+        void SetCookie(string name, string value, bool httpOnly)
+        {
+            var cookie = manager.CreateCookie(name, value, "dayz-map.ru", "/");
+            cookie.IsSecure = true;
+            cookie.IsHttpOnly = httpOnly;
+            cookie.SameSite = CoreWebView2CookieSameSiteKind.Lax;
+            manager.AddOrUpdateCookie(cookie);
+        }
+    }
+
+    internal static string? DiscordNotificationUrl(string? clientId) =>
+        clientId is { Length: >= 1 and <= 20 } && clientId.All(char.IsAsciiDigit)
+            ? $"https://discord.com/oauth2/authorize?client_id={clientId}&integration_type=1&scope=applications.commands"
+            : null;
+
+    private async Task ConfirmMapLogoutAsync(CompanionSession owner)
+    {
+        if (IsDisposed || accountAction is not null || account?.IsCurrent(owner) != true) return;
+        if (MessageBox.Show(this, "Выйти из Companion и встроенной карты? В обычном браузере вы останетесь в аккаунте.",
+            "Выход из аккаунта", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2)
+            != DialogResult.Yes || IsDisposed || !account.IsCurrent(owner)) return;
+        await HandleAccountActionAsync("logout");
+        if (!IsDisposed && account.IsCurrent(owner)) OpenTab("account");
+    }
+
+    private async Task InitializeSessionMapAsync(WebView2 view, CompanionSession? owner)
     {
         // The website allows framing only from its own origin. Keep it in a
         // sibling WebView with no access to the local editor's native commands.
-        await view.EnsureCoreWebView2Async(webView.CoreWebView2.Environment);
+        var environment = webView.CoreWebView2.Environment;
+        var options = environment.CreateCoreWebView2ControllerOptions();
+        options.ProfileName = MapProfileName(owner);
+        await view.EnsureCoreWebView2Async(environment, options);
+        if (view.IsDisposed) return;
         var core = view.CoreWebView2;
         core.Settings.IsWebMessageEnabled = false;
         core.Settings.AreHostObjectsAllowed = false;
+        var manager = core.CookieManager;
+        manager.DeleteAllCookies();
+        string? discordUrl = null;
+        if (owner is not null)
+        {
+            var cookies = await account!.CreateMapSessionAsync(owner, editorLifetime.Token);
+            if (view.IsDisposed || !account.IsCurrent(owner)) return;
+            InstallMapCookies(manager, cookies);
+            discordUrl = DiscordNotificationUrl(cookies.DiscordClientId);
+        }
+        if (view.IsDisposed) return;
+        core.NewWindowRequested += (_, e) =>
+        {
+            if (e.Uri is "https://dayz-map.ru/companion-logout" or "https://dayz-map.ru/companion-discord-notify")
+            {
+                e.Handled = true;
+                if (!e.IsUserInitiated || owner is null || account?.IsCurrent(owner) != true) return;
+                // Leave the WebView callback before showing a modal dialog.
+                if (e.Uri == "https://dayz-map.ru/companion-logout")
+                    BeginInvoke(new Action(() => _ = ConfirmMapLogoutAsync(owner)));
+                else
+                {
+                    try
+                    {
+                        if (discordUrl is null) throw new InvalidOperationException();
+                        Process.Start(new ProcessStartInfo(discordUrl) { UseShellExecute = true });
+                    }
+                    catch (Exception)
+                    {
+                        BeginInvoke(new Action(() => MessageBox.Show(this, "Не удалось открыть Discord. Повторите попытку позже.", "Companion")));
+                    }
+                }
+                return;
+            }
+            if (e.Uri == "https://dayz-map.ru/companion-account" ||
+                Uri.TryCreate(e.Uri, UriKind.Absolute, out var url) && url.Host == "discord.com")
+            {
+                e.Handled = true;
+                OpenTab("account");
+            }
+        };
         using var script = typeof(EditorForm).Assembly.GetManifestResourceStream("DayZMapCompanion.SessionMapView")
             ?? throw new InvalidOperationException("Missing session map presentation.");
         using var reader = new StreamReader(script);
         await core.AddScriptToExecuteOnDocumentCreatedAsync(await reader.ReadToEndAsync());
+        if (view.IsDisposed) return;
         ulong currentNavigation = 0;
         core.NavigationStarting += (_, e) =>
         {
             e.Cancel = !Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri)
                 || uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort || uri.Host != "dayz-map.ru";
+            if (!e.Cancel && (uri!.AbsolutePath == "/companion-account" ||
+                uri.AbsolutePath.StartsWith("/profiles-api/auth/", StringComparison.OrdinalIgnoreCase)))
+            {
+                e.Cancel = true;
+                OpenTab("account");
+            }
             if (!e.Cancel)
             {
+                if (inGameMap) mapOverlay.Hide();
                 currentNavigation = e.NavigationId;
                 sessionMapLoaded = false;
                 displayedSessionPosition = null;
@@ -498,13 +665,14 @@ internal sealed partial class EditorForm : Form
         {
             if (IsDisposed || view.IsDisposed || currentNavigation != e.NavigationId) return;
             sessionMapLoaded = e.IsSuccess;
+            if (!e.IsSuccess && inGameMap) retryMapAfter = DateTime.UtcNow.AddSeconds(10);
             view.Visible = e.IsSuccess && requestedSessionMap is not null && requestedSessionMap == sessionMapAddress;
             if (!e.IsSuccess && requestedSessionMap is not null && requestedSessionMap == sessionMapAddress)
             {
                 sessionMapAddress = null;
                 await ReportSessionMapFailureAsync();
             }
-            else if (view.Visible)
+            else if (view.Visible || inGameMap)
             {
                 displayedSessionPosition = null;
                 await UpdateSessionMapPositionAsync();
@@ -529,14 +697,14 @@ internal sealed partial class EditorForm : Form
 
         var payload = position is null ? null : new
         {
-            position.MapId, position.X, position.Y, position.Z, position.Template,
-            position.MarkerSize, CenterOnPlayer = center || position.CenterOnPlayer, position.KeepZoom, position.CenteringZoom, position.IntervalSeconds, position.MeasuredAt, position.Server
+            position.MapId, position.X, position.Y, position.Z, position.Template, position.Visibility,
+            position.MarkerSize, position.CenterOnPlayer, position.KeepZoom, position.CenteringZoom, position.IntervalSeconds, position.MeasuredAt, position.Server
         };
         var json = JsonSerializer.Serialize(payload, JsonOptions);
         displayedSessionPosition = position;
         try
         {
-            await core.ExecuteScriptAsync($"window.DayZCompanionOverviewPosition?.({json});");
+            await core.ExecuteScriptAsync($"window.DayZCompanionOverviewPosition?.({json}, {(inGameMap ? "true" : "false")}, {(center ? "true" : "false")});");
         }
         catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
         {
@@ -548,7 +716,7 @@ internal sealed partial class EditorForm : Form
     private async Task ReportSessionMapFailureAsync()
     {
         if (!IsDisposed && webView.CoreWebView2 is { } core)
-            await core.ExecuteScriptAsync("window.DayZMapCompanion.sessionMapFailed();");
+            await core.ExecuteScriptAsync($"window.DayZMapCompanion.sessionMapFailed({JsonSerializer.Serialize(sessionMapLoginFailed)});");
     }
 
     private async Task CopySessionMarkerAsync(JsonElement request)
@@ -666,6 +834,10 @@ internal sealed partial class EditorForm : Form
             case "importSessionMarkers":
                 ImportSessionMarkers();
                 DayZStatusRequested?.Invoke();
+                break;
+            case "retrySessionMap":
+                sessionMapLoginFailed = false;
+                await webView.CoreWebView2.ExecuteScriptAsync("window.DayZMapCompanion.reloadSessionMap()");
                 break;
             case "openSessionMap":
                 Process.Start(new ProcessStartInfo(SessionMapAddress(performanceSnapshot.MapName.ToLowerInvariant()) ?? "https://dayz-map.ru/") { UseShellExecute = true });
@@ -802,14 +974,20 @@ internal sealed partial class EditorForm : Form
     private void OnAccountChanged()
     {
         if (!IsHandleCreated || IsDisposed || Disposing) return;
-        try { BeginInvoke(new Action(() => _ = SendStateAsync())); }
+        try { BeginInvoke(new Action(() =>
+        {
+            if (ResetMapIfAccountChanged(account?.Session) && webReady && webView.CoreWebView2 is { } core)
+                _ = core.ExecuteScriptAsync("window.DayZMapCompanion.reloadSessionMap()");
+            _ = SendStateAsync();
+        })); }
         catch (InvalidOperationException) when (IsDisposed || Disposing || !IsHandleCreated) { }
     }
 
-    private async Task HandleAccountActionAsync(JsonElement root)
+    private Task HandleAccountActionAsync(JsonElement root) => HandleAccountActionAsync(GetString(root, "action"), root);
+
+    private async Task HandleAccountActionAsync(string action, JsonElement root = default)
     {
         if (account is null) return;
-        var action = GetString(root, "action");
         if (action == "cancel")
         {
             accountAction?.Cancel();
@@ -1134,11 +1312,13 @@ internal sealed partial class EditorForm : Form
         var profile = config.CurrentProfile;
         var openTab = pendingTab;
         pendingTab = null;
+        var latestPosition = playerPositionMapBridge.GetLatestPosition();
         var payload = new
         {
             config,
             version = Application.ProductVersion.Split('+')[0],
-            measured = playerPositionMapBridge.GetLatestPosition()?.MeasuredAt,
+            measured = latestPosition?.MeasuredAt,
+            preciseUntil = latestPosition?.PreciseUntil,
             defaults = CrosshairProfile.Default(),
             interfaceData = InterfaceData(),
             openTab,
@@ -1177,7 +1357,8 @@ internal sealed partial class EditorForm : Form
         };
         var json = JsonSerializer.Serialize(payload, JsonOptions);
         await webView.CoreWebView2.ExecuteScriptAsync($"window.DayZMapCompanion.receiveState({json});");
-        await UpdateSessionMapPositionAsync();
+        // Also check for stale samples if the GPS stops producing events.
+        mapPositionFeed?.Request();
     }
 
     private async Task RefreshUpdateInfoAsync(bool forceRefresh)
@@ -1299,7 +1480,7 @@ internal sealed partial class EditorForm : Form
             return reader.ReadToEnd();
         }
         return EditorHtml.Replace("/*editor-styles*/", Read("Editor.css")).Replace("/*editor-script*/", Read("Editor.js")).Replace("/*marker-types*/[]", JsonSerializer.Serialize(MapMarkerType.All, new JsonSerializerOptions(JsonSerializerDefaults.Web)), StringComparison.Ordinal)
-            .Replace("/*wheel-icons*/{}", JsonSerializer.Serialize(RadialSettings.Defaults().ToDictionary(label => label, label => WheelMarkerDelivery.MarkerFor(label).Id)), StringComparison.Ordinal)
+            .Replace("/*wheel-types*/[]", JsonSerializer.Serialize(RadialSettings.Defaults().Select(label => RadialSettings.LegacyMarker(label).Id)), StringComparison.Ordinal)
             .Replace("<!-- marker-icons -->", sprite, StringComparison.Ordinal);
     }
 
@@ -1383,13 +1564,14 @@ button:focus-visible, select:focus-visible, input:focus-visible {
 .layout {
   height: 100vh;
   display: grid;
-  grid-template-columns: clamp(154px, 15vw, 226px) minmax(0, 1fr);
+  --sidebar-width: clamp(154px, 15vw, 226px);
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   min-height: 0;
   min-width: 0;
 }
 .layout.with-crosshair-preview {
-  grid-template-columns: clamp(154px, 15vw, 226px) minmax(0, 820px) minmax(260px, 460px);
+  grid-template-columns: var(--sidebar-width) minmax(0, 820px) minmax(260px, 460px);
 }
 .layout:not(.with-crosshair-preview) .preview-wrap { display: none; }
 .panel {
@@ -1417,7 +1599,7 @@ button:focus-visible, select:focus-visible, input:focus-visible {
   line-height: 1.12;
   font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif;
 }
-.brand-icon { width: 29px; height: 35px; flex: none; color: var(--accent); }
+
 .icon { width: 21px; height: 21px; flex: none; vertical-align: middle; }
 .profile-select, .field select, .field input[type="text"], .number-input {
   width: 100%;
@@ -1458,7 +1640,7 @@ button:focus-visible, select:focus-visible, input:focus-visible {
   padding: 0 clamp(12px, 1.55vw, 24px);
 }
 .nav .icon { width: clamp(19px, 1.75vw, 26px); height: clamp(19px, 1.75vw, 26px); }
-.nav button.active, .nav button[aria-expanded="true"].current {
+.nav button.active, .nav button.current {
   border-left-color: var(--accent);
   background: var(--accent-bg);
 }
@@ -1946,45 +2128,43 @@ input[type="color"] {
 .compact-metrics .field { align-content: start; gap: 3px; }
 .compact-metrics strong { color: var(--accent); font-variant-numeric: tabular-nums; font-size: 23px; line-height: 1.15; }
 .compact-settings :is(.compact-row .compact-value, .compact-metrics strong) { min-width: 0; }
-.editor[data-page="overview"] { display: grid; grid-template-rows: minmax(0, 1fr); overflow: clip; }
+.editor[data-page="overview"] { display: grid; grid-template-rows: minmax(0, 1fr); overflow: clip; padding: 0 8px; }
 .layout:not(.with-crosshair-preview) .section.session {
-  width: 100%;
-  min-width: 0;
-  max-width: none;
-  align-content: stretch;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
-  gap: clamp(12px, 2.5vh, 26px);
+  width: 100%; min-width: 0; max-width: none; min-height: 0;
+  grid-template-rows: auto minmax(0, 1fr) auto; gap: 0;
 }
-.session h1 {
-  margin: 0;
-  font: 750 clamp(30px, 3vw, 52px)/1.12 "Segoe UI Variable Display", "Segoe UI", sans-serif;
+.session-bar, .session-footer {
+  display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 5px 4px;
+  font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap;
 }
-.session-bar, .session-card, .session-map {
-  background: linear-gradient(120deg, #1e2327, var(--surface) 75%);
-  border: 1px solid var(--line);
-  border-radius: 8px;
+.session-bar { gap: 12px; padding: 8px 6px; line-height: 20px; container-type: inline-size; }
+.session-bar > :is(h1, span, .cluster, .action) {
+  display: flex; align-items: center; gap: 8px; height: 34px; flex-wrap: nowrap; font: inherit;
 }
-.session-bar {
-  display: flex;
-  align-items: center;
-  gap: clamp(15px, 2.7vw, 42px);
-  min-height: clamp(43px, 3.7vw, 60px);
-  padding: 8px clamp(14px, 2.1vw, 32px);
-  font-size: clamp(15px, 1.45vw, 23px);
+.session-bar .cluster { margin: 0 4px; cursor: pointer; }
+.session-bar input[data-map-overlay] { margin: 0; }
+.session-bar kbd { font: inherit; color: var(--muted); }
+.session-bar .action.icon-tool { width: 34px; flex: none; justify-content: center; padding: 0; }
+.session-bar .icon-tool svg { display: block; }
+.session-visibility { display: flex; align-items: center; gap: 8px; }
+.session-bar > h1 { min-width: 0; margin: 0 auto 0 0; font: inherit; }
+.session-bar > span { min-width: 0; }
+.session-bar > span::before { content: ""; height: 20px; border-left: 1px solid var(--line); margin-right: 4px; }
+.session-bar .icon, .session-footer .icon { width: 18px; height: 18px; color: var(--accent); }
+.session-bar b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.session .action { min-height: 32px; padding: 4px 9px; font-size: 14px; }
+.session-bar .action { background: transparent; border-color: transparent; color: var(--muted); }
+.session-bar .action:hover, .nav-toggle:hover { background: var(--raised); }
+.session-bar .action b { color: var(--accent); }
+@container (max-width: 720px) {
+  .session-bar .cluster kbd { display: none; }
+  .session-bar .action[data-tab] { padding-inline: 4px; }
 }
-.session-bar > span { display: flex; align-items: center; gap: clamp(8px, 1.2vw, 18px); min-width: 0; }
-.session-bar > span + span { border-left: 1px solid #687176; padding-left: clamp(15px, 2.7vw, 42px); }
-.session-bar .icon { width: clamp(21px, 1.8vw, 27px); height: clamp(21px, 1.8vw, 27px); }
-.session-bar b { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.session-grid {
-  display: grid;
-  min-height: 0;
-  grid-template-columns: minmax(0, 1.44fr) minmax(258px, 1fr);
-  grid-template-rows: minmax(340px, 1fr);
-  gap: clamp(12px, 1.25vw, 22px);
-  overflow: auto;
-}
+.session-footer { flex-wrap: wrap; gap: 5px 10px; color: var(--muted); }
+.session-footer b { margin-left: 5px; color: var(--text); }
+.session-visibility { margin-left: auto; }
 .session-map {
+  border: 1px solid var(--line);
   min-height: 0;
   display: grid;
   place-content: center;
@@ -1995,17 +2175,7 @@ input[type="color"] {
   background: radial-gradient(ellipse at 40% 40%, #273333, #1a2226);
 }
 .session-map p { margin: 0; color: var(--muted); }
-.session-side { min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 14px; }
-.session-card { min-width: 0; padding: 14px; }
-.session-card h2 { font: 700 clamp(21px, 2vw, 25px)/1.16 "Segoe UI Variable Display", "Segoe UI", sans-serif; margin: 0; }
-.session-coordinates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 18px 0 12px; }
-.session-coordinate { min-width: 0; padding: 9px 14px; background: var(--chrome); border: 1px solid var(--line); border-radius: 8px; color: var(--muted); font-size: 16px; }
-.session-coordinate b { display: block; font: 720 clamp(26px, 3.2vw, 38px)/1.1 "Segoe UI Variable Display", "Segoe UI", sans-serif; color: var(--text); font-variant-numeric: tabular-nums; }
-.session-visibility { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; min-height: 38px; font-size: 16px; }
-.session-visibility > .icon:last-child { margin-left: auto; margin-right: 3px; width: 16px; height: 16px; color: var(--text); }
-.session-markers { min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 12px; }
 .session-marker-list { overflow: auto; scrollbar-width: thin; border-top: 1px solid var(--line); }
-.session-markers .session-marker-list { min-height: 0; overscroll-behavior: contain; }
 .session-marker {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto auto auto;
@@ -2055,44 +2225,18 @@ input[type="color"] {
   cursor: pointer;
 }
 .session-marker-popover button:is(:hover, :focus-visible) { background: var(--accent-bg); }
-.layout:not(.with-crosshair-preview) .session-marker-actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: stretch;
-  gap: 8px 12px;
-  margin-bottom: 8px;
-}
-.layout:not(.with-crosshair-preview) .session-marker-actions .action {
-  min-height: 40px;
-  padding: 4px 6px;
-  line-height: 1.15;
-  font-size: clamp(13px, 1.1vw, 16px);
-  font-weight: 650;
-  overflow-wrap: normal;
-}
-.session-marker-actions .action:not(.primary) { border-color: #79828a; }
-.session-marker-actions .action:disabled { background: #20262b; border-color: #414b52; color: #929ca3; }
-.session-marker-actions .action.primary:disabled { background: #203e44; border-color: #31575e; color: #a9c4c8; }
 .session-marker-import-hint { grid-column: 1 / -1; flex-basis: 100%; }
 .session-empty { margin: 12px 0; color: var(--muted); font-size: clamp(14px, 1.12vw, 18px); }
-.session-footer { display: flex; align-items: center; gap: clamp(10px, 2.2vw, 38px); border-top: 1px solid var(--line); padding-top: clamp(4px, 1vh, 12px); }
-.session-footer .action { border-color: transparent; background: transparent; padding: 0 7px; color: var(--muted); font-size: clamp(15px, 1.4vw, 23px); }
-.session-footer .action + .action { border-left: 1px solid var(--line); border-radius: 0; padding-left: clamp(11px, 2vw, 32px); }
-.session-footer .action + .action:hover { border-radius: 0 7px 7px 0; }
-.session-footer .action:hover { background: var(--raised); }
-.session-footer b { margin-left: 4px; color: var(--accent); font-variant-numeric: tabular-nums; }
 @media (max-width: 1160px) {
-  .layout.with-crosshair-preview { grid-template-columns: clamp(154px, 15vw, 226px) minmax(0, 1fr); }
+  .layout.with-crosshair-preview { grid-template-columns: var(--sidebar-width) minmax(0, 1fr); }
   .layout.with-crosshair-preview .editor { padding-bottom: 0; }
   .layout.with-crosshair-preview .preview-wrap { grid-column: 2; margin: 8px 14px 12px; height: clamp(145px, 26vh, 205px); max-width: 792px; }
   .layout.with-crosshair-preview { grid-template-rows: minmax(0, 1fr) auto; }
   .layout.with-crosshair-preview .sidebar { grid-row: span 2; }
 }
 @media (max-width: 760px) {
-  .layout, .layout.with-crosshair-preview { grid-template-columns: 142px minmax(0, 1fr); }
-  .session-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto; align-content: start; }
-  .session-map { min-height: 330px; }
-  .session-markers { min-height: 170px; max-height: 330px; }
+  .layout { --sidebar-width: 142px; }
+
 }
 /*editor-styles*/
 </style>
@@ -2113,7 +2257,9 @@ input[type="color"] {
 <main class="layout" id="layout">
   <aside class="sidebar" aria-label="Разделы приложения">
     <div class="brand">
-      <svg class="brand-icon" viewBox="0 0 24 28" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M12 0a11 11 0 0 0-11 11c0 7 11 17 11 17s11-10 11-17A11 11 0 0 0 12 0Zm0 7a4 4 0 1 1 0 8 4 4 0 0 1 0-8Z"/></svg>
+      <button class="action nav-toggle" id="nav-toggle" aria-controls="nav" type="button">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 5h18M3 12h18M3 19h18"/></svg>
+      </button>
       <strong>DayZ-Map<br>Companion</strong>
     </div>
     <nav class="nav" id="nav" aria-label="Навигация"></nav>
@@ -2127,6 +2273,7 @@ input[type="color"] {
     <img class="preview" id="preview" alt="">
   </section>
 </main>
+<div id="nav-flyout" popover="manual" role="menu"></div>
 <div class="session-marker-popover" id="session-marker-popover" popover="manual" role="menu" aria-label="Действия с меткой">
   <button type="button" role="menuitem" data-copy-session-marker="coordinates">Копировать координаты</button>
   <button type="button" role="menuitem" data-copy-session-marker="name">Копировать название</button>
@@ -2152,7 +2299,7 @@ let playerPositionSettingsTimer = null;
 let treasureTypeMenuUp = false;
 let treasureMapMenuUp = false;
 let treasureProfileMenuUp = false;
-const wheelIcons = /*wheel-icons*/{};
+const defaultWheelTypes = /*wheel-types*/[];
 const treasureMarkerTypes = /*marker-types*/[];
 const treasureMarkerIcon = (type, color) => `<svg class="treasure-type-icon" style="color:${color}" viewBox="0 0 24 24" aria-hidden="true"><use href="#${type}"></use></svg>`;
 const playerPositionShapes = [
@@ -2161,6 +2308,17 @@ const playerPositionShapes = [
   ["hexagon", "⬢", "Шестиугольник"], ["pentagon", "⬠", "Пятиугольник"], ["x", "✕", "X"], ["paw", "🐾", "Лапка"]
 ].map(([id, icon, name]) => ({ id, icon, name }));
 document.addEventListener("keydown", event => {
+  if (flyoutTrigger && ["Escape", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Escape") return closeNavFlyout(true);
+    const buttons = [...navFlyout.querySelectorAll("button")];
+    const index = buttons.indexOf(document.activeElement);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+      : (index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length;
+    buttons[next].focus();
+    return;
+  }
   if (event.key === "Escape") {
     if (sessionMarkerSelection) {
       closeSessionMarkerMenu(true);
@@ -2213,6 +2371,7 @@ function setBinding(config,key,value){
   else config.Hotkeys[key]=value;
 }
 const defaultHotkeys = {
+  ToggleCompanionFocus: { Enabled: true, Key: "Space", Control: true, Alt: true, Shift: false, Win: false },
   Wheel: { Enabled:true, Key:"F4", Control:false, Alt:false, Shift:false, Win:false },
   ToggleOverlay: { Enabled: true, Key: "X", Control: true, Alt: true, Shift: false, Win: false },
   PreviousProfile: { Enabled: true, Key: "Left", Control: true, Alt: true, Shift: false, Win: false },
@@ -2221,6 +2380,9 @@ const defaultHotkeys = {
   OpacityDown: { Enabled: true, Key: "Down", Control: true, Alt: true, Shift: false, Win: false },
   SizeUp: { Enabled: true, Key: "PageUp", Control: true, Alt: true, Shift: false, Win: false },
   SizeDown: { Enabled: true, Key: "PageDown", Control: true, Alt: true, Shift: false, Win: false },
+  ToggleMapOverlay: { Enabled: true, Key: "M", Control: true, Alt: true, Shift: false, Win: false },
+  MapZoomIn: { Enabled: true, Key: "Add", Control: false, Alt: false, Shift: false, Win: false },
+  MapZoomOut: { Enabled: true, Key: "Subtract", Control: false, Alt: false, Shift: false, Win: false },
   ToggleBattlePassOverlay: { Enabled: true, Key: "F8", Control: true, Alt: true, Shift: false, Win: false },
   ScanBattlePass: { Enabled: false, Key: "None", Control: true, Alt: true, Shift: false, Win: false },
   ToggleBattlePassDescriptions: { Enabled: true, Key: "F12", Control: true, Alt: true, Shift: false, Win: false },
@@ -2231,7 +2393,7 @@ const iconPaths = {
   account: '<circle cx="12" cy="8" r="4"/><path d="M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2"/>',
   chevronDown: '<path d="m4 8 8 8 8-8"/>',
   overview: '<path d="m3 11 9-8 9 8M5 10v11h5v-6h4v6h5V10"/>',
-  position: '<circle cx="12" cy="12" r="8"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/>',
+  position: '<path d="M21 3 3 11l8 2 2 8Z"/>',
   performance: '<path d="M3 3v18h18M6 14l4-6 4 7 6-10"/>',
   markers: '<path d="M20 10c0 5-8 11-8 11S4 15 4 10a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/>',
   marker: '<path stroke="none" fill="currentColor" fill-rule="evenodd" d="M12 2a8 8 0 0 0-8 8c0 5 8 12 8 12s8-7 8-12a8 8 0 0 0-8-8Zm0 5a3 3 0 1 1 0 6 3 3 0 0 1 0-6Z"/>',
@@ -2578,21 +2740,69 @@ function primaryTab(tab) {
   return sectionLinks.find(([,settings]) => settings === tab)?.[0] || tab;
 }
 
+let collapsed = true;
+const navFlyout = document.getElementById("nav-flyout");
+let flyoutTrigger = null;
+
+function navChildren(item, primary, popup = false) {
+  return item.tabs.map(([id, label]) => `<button ${popup ? 'role="menuitem"' : ""} ${id === primary ? 'class="active" aria-current="page"' : ""} data-tab="${id}">${label}</button>`).join("");
+}
+
+function closeNavFlyout(restoreFocus = false) {
+  if (!flyoutTrigger) return;
+  const trigger = flyoutTrigger;
+  flyoutTrigger = null;
+  trigger.setAttribute("aria-expanded", "false");
+  navFlyout.hidePopover();
+  navFlyout.replaceChildren();
+  if (restoreFocus) trigger.focus({preventScroll:true});
+  syncSessionMapPlacement();
+}
+
+function toggleNavFlyout(trigger) {
+  const wasOpen = trigger === flyoutTrigger;
+  closeNavFlyout();
+  if (wasOpen) return;
+  const item = navigation.find(entry => entry.id === trigger.dataset.navGroup);
+  flyoutTrigger = trigger;
+  trigger.setAttribute("aria-expanded", "true");
+  navFlyout.setAttribute("aria-label", item.label);
+  navFlyout.innerHTML = `<strong>${item.label}</strong>${navChildren(item, primaryTab(activeTab), true)}`;
+  const anchor = trigger.getBoundingClientRect();
+  const scale = document.getElementById("layout").style.zoom || 1;
+  navFlyout.style.zoom = scale;
+  navFlyout.showPopover();
+  const height = navFlyout.getBoundingClientRect().height;
+  const top = Math.min(anchor.top, innerHeight - height - 8);
+  navFlyout.style.left = (anchor.right + 6) / scale + "px";
+  navFlyout.style.top = Math.max(8, top) / scale + "px";
+  (navFlyout.querySelector(".active") || navFlyout.querySelector("button")).focus({preventScroll:true});
+  syncSessionMapPlacement();
+}
+
 function renderSidebar() {
+  closeNavFlyout();
+  const layout = document.getElementById("layout");
+  layout.classList.toggle("nav-collapsed", collapsed);
+  const toggle = document.getElementById("nav-toggle");
+  toggle.title = collapsed ? "Развернуть меню Companion" : "Свернуть меню Companion";
+  toggle.setAttribute("aria-label", toggle.title);
+  toggle.setAttribute("aria-expanded", String(!collapsed));
   const primary = primaryTab(activeTab);
   document.getElementById("nav").innerHTML = navigation.map(item => {
     if (item.tab) {
       const [id, label] = item.tab;
       const current = id === primary;
-      return `<button class="nav-main ${current ? "active" : ""}" ${current ? 'aria-current="page"' : ""} data-tab="${id}">${icon(item.icon)}${label}</button>`;
+      return `<button title="${label}" aria-label="${label}" class="nav-main ${current ? "active" : ""}" ${current ? 'aria-current="page"' : ""} data-tab="${id}">${icon(item.icon)}${label}</button>`;
     }
-    const open = expandedNavGroups.has(item.id);
+    const open = !collapsed && expandedNavGroups.has(item.id);
     const current = item.tabs.some(([id]) => id === primary);
-    const children = item.tabs.map(([id, label]) => `<button ${id === primary ? 'class="active" aria-current="page"' : ""} data-tab="${id}">${label}</button>`).join("");
-    return `<div class="nav-group"><button class="nav-group-toggle ${current ? "current" : ""}" aria-expanded="${open}" data-nav-group="${item.id}">${icon(item.icon)}${item.label}<span aria-hidden="true">${open ? "▾" : "▸"}</span></button>${open ? `<div class="nav-children">${children}</div>` : ""}</div>`;
+    const children = open ? navChildren(item, primary) : "";
+    const popup = collapsed ? 'aria-haspopup="menu" aria-controls="nav-flyout"' : "";
+    return `<div class="nav-group"><button title="${item.label}" aria-label="${item.label}" class="nav-group-toggle ${current ? "current" : ""}" aria-expanded="${open}" ${popup} data-nav-group="${item.id}">${icon(item.icon)}${item.label}<span aria-hidden="true">${open ? "▾" : "▸"}</span></button>${open ? `<div class="nav-children">${children}</div>` : ""}</div>`;
   }).join("");
   styleSidebar();
-  document.querySelector("#nav [aria-current]")?.scrollIntoView({block:"nearest"});
+  document.querySelector("#nav [aria-current], #nav .current[aria-expanded=false]")?.scrollIntoView({block:"nearest"});
 }
 
 function expandNavForTab(tab) {
@@ -2723,9 +2933,14 @@ function renderWheel() {
     <p class="limit">При отпускании клавиши метка отправится на DayZ-Map.ru по последним координатам персонажа. Нужна позиция GPS не старше 5 секунд.</p>
     ${settingRow("Включить в DayZ", `<input type="checkbox" data-wheel-enabled ${wheel.Enabled ? "checked" : ""}>`)}
     <h3>Облачные профили по картам</h3>
+    ${settingRow("Куда ставить метки", `<select data-wheel-target>${options([
+      ["maps", "Выбранный профиль для каждой карты"],
+      ["overview", "Текущий профиль из «Обзора»"]
+    ], wheel.UseOverviewProfile ? "overview" : "maps")}</select>`)}
     ${!destination ? '<div class="actions"><button class="action" data-tab="account">Войти в аккаунт</button></div>' :
+      wheel.UseOverviewProfile ? '<p class="limit">Откройте в «Обзоре» карту текущего сервера и выберите облачный профиль с правом записи. При смене профиля следующие метки попадут в него.</p><div class="actions"><button class="action" data-tab="overview">Открыть «Обзор»</button></div>' :
       targets || '<p class="limit">Нет доступных карт. Проверьте подключение к аккаунту.</p>'}
-    <p class="limit">Карта определяется по серверу. Без выбранного профиля отправки нет. Метку увидят участники профиля, даже если ваша позиция видна только вам.</p>
+    <p class="limit">${wheel.UseOverviewProfile ? "" : "Карта определяется по серверу. Без выбранного профиля отправки нет. "}Метку увидят участники профиля, даже если ваша позиция видна только вам.</p>
     <div class="actions"><button class="action" data-tab="player-position">Настроить GPS</button></div>
     <h3>Управление</h3>
     <button class="action" data-tab="hotkeys" data-keys="wheel">Клавиша выбора · ${shortcut}</button>
@@ -2735,11 +2950,24 @@ function renderWheel() {
     <p class="limit">Предпросмотр в Companion не отправляет метки. Выберите сектор и нажмите ${shortcut}.</p>`;
 }
 
+function mapOverlayToggle() {
+  return `<label class="cluster" title="Показывать карту поверх активного окна DayZ"><input type="checkbox" data-map-overlay ${state.dayZ.settings.MapOverlay.Enabled ? "checked" : ""}>Карта в игре ${keyHint("ToggleMapOverlay")}</label>`;
+}
+
 function renderGeneral() {
+  const map = state.dayZ.settings.MapOverlay;
 
   return `<h2>Общие</h2>
-    <div class="field"><h3>Интерфейс в игре</h3><span class="limit">Расположение и размеры прицела, колеса меток, заданий и мониторинга.</span>
+    <div class="field"><h3>Интерфейс в игре</h3><span class="limit">Расположение и размеры прицела, колеса меток, заданий, карты и мониторинга.</span>
     <div class="actions"><button class="action primary" data-ui="liveLayout">Настроить поверх игры</button><button class="action" data-ui="layout">Предпросмотр</button></div></div>
+    <div class="field" data-map-settings>
+      <div class="compact-row">${mapOverlayToggle()}<button class="action" data-ui="arrange:map">Настроить положение и размер</button></div>
+      <label class="compact-row">Непрозрачность карты
+        <input type="range" min="10" max="100" step="1" value="${map.Opacity}" data-map-opacity>
+        <output>${map.Opacity}%</output>
+      </label>
+      ${renderOverlayCamera(map)}
+    </div>
     ${settingRow("Запускать вместе с Windows", `<input type="checkbox" ${state.config.StartWithWindows ? "checked" : ""} data-general-check="StartWithWindows">`)}
     ${settingRow("Запускать свёрнутым в трей", `<input type="checkbox" ${state.config.StartMinimizedToTray ? "checked" : ""} data-general-check="StartMinimizedToTray">`)}
     <div class="actions"><button class="action danger" data-command="exitApplication">Выйти из приложения</button></div>`;
@@ -2901,6 +3129,11 @@ function syncSessionMapPlacement() {
   const scale = window.devicePixelRatio;
   const placement = { map: map?.dataset.map || "", left: Math.round(left * scale), top: Math.round(top * scale),
     width: Math.round(Math.max(0, right - left) * scale), height: Math.round(Math.max(0, bottom - top) * scale) };
+  if (map && flyoutTrigger) {
+    const rect = navFlyout.getBoundingClientRect();
+    const x = Math.floor(rect.left * scale), y = Math.floor(rect.top * scale);
+    placement.flyout = { left: x, top: y, width: Math.ceil(rect.right * scale) - x, height: Math.ceil(rect.bottom * scale) - y };
+  }
   const signature = JSON.stringify(placement);
   if (signature === lastMapPlacement) return;
   lastMapPlacement = signature;
@@ -2908,40 +3141,32 @@ function syncSessionMapPlacement() {
 }
 
 function renderOverview() {
-  return `<h1>Игровая сессия</h1>
-    <div class="session-bar">
-      <span>${icon("server")}<b data-session-server>—</b></span>
+  return `<div class="session-bar">
+      <h1>${icon("server")}<b data-session-server>—</b></h1>
       <span>${icon("map")}<b data-session-world>—</b></span>
-    </div>
-    <div class="session-grid">
-      <div class="session-map" data-session-map aria-label="Интерактивная карта" role="region">
-        <p data-session-map-status>—</p>
-        <button class="action" data-command="openSessionMap">Открыть карту в браузере ↗</button>
-      </div>
-      <div class="session-side">
-        <div class="session-card">
-          <h2>Позиция игрока</h2>
-          <div class="session-coordinates">
-            <div class="session-coordinate" title="Последняя распознанная координата X">X<b data-session-x>—</b></div>
-            <div class="session-coordinate" title="Последняя распознанная координата Z">Z<b data-session-z>—</b></div>
-          </div>
-          <button class="action session-visibility" data-tab="player-position" title="Настроить видимость позиции">${icon("eye")}<span data-session-visibility>Только мне</span>${icon("chevronDown")}</button>
-        </div>
-        <div class="session-card session-markers">
-          <h2>Метки</h2>
-          <div class="session-marker-list" data-session-markers></div>
-          ${renderSessionMarkerActions("session-marker-actions")}
-        </div>
-      </div>
-    </div>
-    <footer class="session-footer">
+      ${mapOverlayToggle()}
+      ${layoutButton("overview")}
+      <button class="action icon-tool" data-ui="mapSettings" title="Настройки карты в игре" aria-label="Настройки карты в игре">${icon("application")}</button>
       <button class="action" data-tab="performance">FPS <b data-performance-value="Fps">—</b></button>
       <button class="action" data-tab="performance">Пинг <b data-performance-value="Ping">—</b></button>
+    </div>
+    <div class="session-map" data-session-map aria-label="Интерактивная карта" role="region">
+      <p data-session-map-status>—</p>
+      <button class="action" data-command="retrySessionMap" hidden>Повторить</button>
+      <button class="action" data-command="openSessionMap">Открыть карту в браузере ↗</button>
+    </div>
+    <footer class="session-footer">
+      <span>X<b data-session-x>—</b></span>
+      <span>Z<b data-session-z>—</b></span>
+      <span class="limit" data-age></span>
+      ${btn("copy","Копировать")}
+      <button class="action session-visibility" data-tab="player-position" title="Настроить видимость позиции">${icon("eye")}<span data-session-visibility>—</span>${icon("chevronDown")}</button>
+      ${btn("center","В центр")}
     </footer>`;
 }
 
-function renderSessionMarkerActions(className = "") {
-  return `<div class="actions ${className}">
+function renderSessionMarkerActions() {
+  return `<div class="actions">
     <button class="action" data-command="exportSessionMarkers" title="Сохранить метки игры в JSON">Выгрузить в JSON</button>
     <button class="action primary" data-command="importSessionMarkers" title="Загрузить метки из JSON">Загрузить из JSON</button>
     <div class="limit session-marker-import-hint" data-session-marker-import-hint hidden></div>
@@ -2952,6 +3177,8 @@ function refreshOverview() {
   refreshSessionMarkers();
   const mapBody = document.querySelector("[data-session-map]");
   if (!mapBody) return;
+  const toggle = document.querySelector("[data-map-overlay]");
+  if (toggle) toggle.checked = state.dayZ.settings.MapOverlay.Enabled;
   const performance = state.performance || {};
   const settings = state.playerPosition?.settings || {};
   const server = performance.Server || "";
@@ -2959,7 +3186,7 @@ function refreshOverview() {
   const activeMap = ["chernarus", "chernarusplus"].includes(mapKey) ? "cherno" : mapKey;
   const mapId = server ? activeMap : "cherno";
   const map = Object.hasOwn(sessionMaps, mapId) ? sessionMaps[mapId] : null;
-  const position = Number.isInteger(settings.LastX) && Number.isInteger(settings.LastZ)
+  const position = Number.isFinite(settings.LastX) && Number.isFinite(settings.LastZ)
     ? { Name: "Последняя позиция игрока", X: settings.LastX, Z: settings.LastZ }
     : null;
   const setText = (key, value) => {
@@ -2987,7 +3214,7 @@ function refreshSessionMarkers() {
   const server = state.performance?.Server || "";
   const status = state.dayZ?.status || {};
   const markers = server && server === status.MarkerServer ? status.SessionMarkers || [] : [];
-  const markerMessage = activeTab === "overview" ? "—" : !server ? "Список меток сервера появится после подключения." :
+  const markerMessage = !server ? "Список меток сервера появится после подключения." :
     !status.PrivateMarkersPath ? "Укажите файл меток в настройках." :
     status.MarkerServer !== server ? "Чтение меток…" : "У текущего сервера пока нет меток.";
   const listSignature = JSON.stringify([markers, markerMessage]);
@@ -3003,8 +3230,8 @@ function refreshSessionMarkers() {
   if (activeTab === "dayz") listMarkers();
   importButton.disabled = Boolean(reason);
   const hint = document.querySelector("[data-session-marker-import-hint]");
-  hint.textContent = activeTab === "overview" ? "" : reason;
-  hint.hidden = !reason || activeTab === "overview";
+  hint.textContent = reason;
+  hint.hidden = !reason;
   importButton.title = reason || "Загрузить метки из JSON";
 }
 
@@ -3068,6 +3295,16 @@ function renderAccount() {
     </div></div>${status}`;
 }
 
+function renderOverlayCamera(map) {
+  const follow = map.CenterOnPlayer !== false;
+  const keep = map.KeepZoom !== false;
+  return `<h3>Карта поверх игры</h3>
+    <label class="compact-row">Центрировать на игроке <input type="checkbox" data-map-center ${follow ? "checked" : ""}></label>
+    <label class="compact-row">Сохранять масштаб из «Обзора» <input type="checkbox" data-map-keep-zoom ${keep ? "checked" : ""} ${follow ? "" : "disabled"}></label>
+    <label class="compact-row">Зум центрирования <input class="number" data-map-zoom type="number" min="2" max="12" step="1" value="${map.CenteringZoom ?? 8}" ${follow && !keep ? "" : "disabled"}></label>
+    <div class="limit">Зум центрирования в игре: ${keyHint("MapZoomIn")} и ${keyHint("MapZoomOut")}. Нажатие сохраняет отдельный зум для оверлея. Для слежения включите GPS.</div>`;
+}
+
 function renderPlayerPosition(settingsOnly = false) {
   const data = state.playerPosition || {};
   const s = data.settings || {};
@@ -3080,11 +3317,12 @@ function renderPlayerPosition(settingsOnly = false) {
   if (settingsOnly) return `<h2>Настройки позиции</h2>
     ${settingsDetails("position-display", "Маркер и отображение карты", `
     <div class="field" data-position-centering-block>
+      <h3>«Обзор» и карта в браузере</h3>
       <label class="compact-row">Центрировать карту на позиции игрока <input type="checkbox" data-position-center ${s.CenterOnPlayer ? "checked" : ""}></label>
       <label class="compact-row">Сохранять текущий зум <input type="checkbox" data-position-keep-zoom ${s.KeepZoom !== false ? "checked" : ""} ${s.CenterOnPlayer ? "" : "disabled"}></label>
       <label class="compact-row">Зум центрирования <input class="number" data-position-zoom type="number" min="2" max="12" step="1" value="${s.CenteringZoom ?? 8}" ${s.CenterOnPlayer && s.KeepZoom === false ? "" : "disabled"}></label>
-      <div class="limit">Действует в «Обзоре» и на сайте для вашей позиции.</div>
     </div>
+    <div class="field">${renderOverlayCamera(state.dayZ.settings.MapOverlay)}</div>
     <div class="field" data-position-marker-block>
       <label class="compact-row">Имя маркера <input data-position-name type="text" value="${escapeHtml(s.MarkerName || "")}" placeholder="Подпись маркера"></label>
       <label class="compact-row">Цвет индикатора <input class="treasure-color-picker" data-position-color type="color" value="${escapeHtml(s.MarkerColor || "#3498db")}"></label>
@@ -3284,6 +3522,7 @@ function addSectionLinks(editor) {
 }
 
 const keyGroups = {
+  companion: ["Companion", { ToggleCompanionFocus: "Переключаться между Companion и предыдущим окном" }],
   crosshair: ["Прицел", {
     ToggleOverlay: "Показать или скрыть прицел",
     PreviousProfile: "Предыдущий профиль",
@@ -3292,6 +3531,11 @@ const keyGroups = {
     OpacityDown: "Уменьшить непрозрачность",
     SizeUp: "Увеличить размер",
     SizeDown: "Уменьшить размер"
+  }],
+  map: ["Карта", {
+    ToggleMapOverlay: "Показать или скрыть карту поверх игры",
+    MapZoomIn: "Увеличить зум центрирования в игре",
+    MapZoomOut: "Уменьшить зум центрирования в игре"
   }],
   tasks: ["Задания", {
     ToggleBattlePassOverlay: "Показать или скрыть оверлей",
@@ -3688,6 +3932,17 @@ function bindEditorEvents() {
   }
   syncSessionMapPlacement();
   refreshPerformanceStatus();
+  document.querySelector("[data-map-overlay]")?.addEventListener("change", event =>
+    updateDayZ(settings => settings.MapOverlay.Enabled = event.target.checked));
+  document.querySelector("[data-map-center]")?.addEventListener("change", event =>
+    updateDayZ(settings => settings.MapOverlay.CenterOnPlayer = event.target.checked));
+  document.querySelector("[data-map-keep-zoom]")?.addEventListener("change", event =>
+    updateDayZ(settings => settings.MapOverlay.KeepZoom = event.target.checked));
+  document.querySelector("[data-map-zoom]")?.addEventListener("change", event =>
+    updateDayZ(settings => settings.MapOverlay.CenteringZoom = Math.max(2, Math.min(12, Math.round(event.target.valueAsNumber || 8)))));
+  const mapOpacity = document.querySelector("[data-map-opacity]");
+  mapOpacity?.addEventListener("input", () => mapOpacity.nextElementSibling.value = mapOpacity.value + "%");
+  mapOpacity?.addEventListener("change", () => updateDayZ(settings => settings.MapOverlay.Opacity = mapOpacity.valueAsNumber));
   document.querySelectorAll("[data-performance-check]").forEach(input => input.addEventListener("change", () => updateDayZ(settings => {
     settings.Performance ||= {};
     settings.Performance[input.dataset.performanceCheck] = input.checked;
@@ -3891,10 +4146,15 @@ function bindEditorEvents() {
   document.querySelectorAll("[data-bp-number]").forEach(input => input.addEventListener("change", () => updateBattlePass(settings => settings[input.dataset.bpNumber] = Number(input.value))));
   document.querySelectorAll("[data-bp-percent]").forEach(input => input.addEventListener("change", () => updateBattlePass(settings => settings[input.dataset.bpPercent] = Number(input.value) / 100)));
   document.querySelector("[data-wheel-enabled]")?.addEventListener("change", e => update(c => c.Wheel.Enabled = e.target.checked));
+  document.querySelector("[data-wheel-target]")?.addEventListener("change", e => update(c => c.Wheel.UseOverviewProfile = e.target.value === "overview"));
   document.querySelectorAll("[data-wheel-profile]").forEach(input =>
     input.addEventListener("change", () => update(c => c.Wheel.Profiles[input.dataset.wheelProfile] = input.value)));
   document.querySelector("[data-wheel-mode]")?.addEventListener("change", e => update(c => c.Wheel.Mode = e.target.value));
-  document.querySelector("[data-wheel-reset]")?.addEventListener("click", () => update(c => {c.Wheel.Labels = [...state.wheelDefaults];c.Wheel.Colors=Array(8).fill(null)}));
+  document.querySelector("[data-wheel-reset]")?.addEventListener("click", () => update(c => {
+    c.Wheel.Labels = [...state.wheelDefaults];
+    c.Wheel.Types = [...defaultWheelTypes];
+    c.Wheel.Colors = Array(8).fill(null);
+  }));
   document.querySelectorAll("[data-overlay-size]").forEach(input => {
     input.addEventListener("change", () => update(config => config.OverlayWindowSize = input.value));
   });
@@ -4239,7 +4499,8 @@ function mutateImage(layer, action) {
 
 function displayHotkey(binding) {
   if (!binding || !binding.Enabled || !binding.Key || binding.Key === "None") return "Отключено";
-  return [binding.Control && "Ctrl", binding.Alt && "Alt", binding.Shift && "Shift", binding.Win && "Win", binding.Key].filter(Boolean).join("+");
+  const key = binding.Key === "Add" ? "Num +" : binding.Key === "Subtract" ? "Num −" : binding.Key;
+  return [binding.Control && "Ctrl", binding.Alt && "Alt", binding.Shift && "Shift", binding.Win && "Win", key].filter(Boolean).join("+");
 }
 
 function hotkeyRegistrationWarning(key) {
@@ -4325,13 +4586,25 @@ document.addEventListener("click", event => {
     return;
   }
   closeSessionMarkerMenu();
+  if (event.target.closest("#nav-toggle")) {
+    collapsed = !collapsed;
+    expandNavForTab(primaryTab(activeTab));
+    renderSidebar();
+    syncSessionMapPlacement();
+    return;
+  }
   const navGroup = event.target.closest("[data-nav-group]");
   if (navGroup) {
+    if (collapsed) {
+      toggleNavFlyout(navGroup);
+      return;
+    }
     const id = navGroup.dataset.navGroup;
-    const wasOpen = expandedNavGroups.has(id);
+    const wasOpen = navGroup.getAttribute("aria-expanded") === "true";
     expandedNavGroups.clear();
     if (!wasOpen) expandedNavGroups.add(id);
     renderSidebar();
+    if (activeTab === "overview") syncSessionMapPlacement();
     return;
   }
   const tab = event.target.closest("[data-tab]");
@@ -4417,7 +4690,7 @@ function refreshPlayerPositionStatus() {
   if (!error) return;
   const data = state.playerPosition || {};
   const settings = data.settings || {};
-  if (last) last.textContent = Number.isInteger(settings.LastX) ? `X ${settings.LastX} · Y ${settings.LastY} · Z ${settings.LastZ}` : "—";
+  if (last) last.textContent = Number.isFinite(settings.LastX) ? `X ${settings.LastX} · Y ${settings.LastY} · Z ${settings.LastZ}` : "—";
   const message = (settings.Enabled && !settings.Paused) || !last
     ? settings.LastError || (settings.Enabled ? data.feedback : "") || ""
     : "";
@@ -4459,10 +4732,19 @@ sessionMarkerPopover.addEventListener("focusout", event => {
 document.addEventListener("pointerdown", event => {
   if (!event.target.closest("#session-marker-popover, [data-session-marker-menu]")) closeSessionMarkerMenu();
 });
-document.addEventListener("scroll", () => closeSessionMarkerMenu(), true);
-window.addEventListener("blur", () => closeSessionMarkerMenu());
-window.addEventListener("resize", () => {
+function dismissFlyoutOutside(event) {
+  if (flyoutTrigger && !navFlyout.contains(event.target) && !flyoutTrigger.contains(event.target)) closeNavFlyout();
+}
+document.addEventListener("pointerdown", dismissFlyoutOutside);
+document.addEventListener("focusin", dismissFlyoutOutside);
+function dismissMenus() {
   closeSessionMarkerMenu();
+  closeNavFlyout();
+}
+document.addEventListener("scroll", dismissMenus, true);
+window.addEventListener("blur", dismissMenus);
+window.addEventListener("resize", () => {
+  dismissMenus();
   syncSessionMapPlacement();
 });
 document.querySelectorAll("[data-window-command]").forEach(button => {
@@ -4483,9 +4765,16 @@ window.DayZMapCompanion = {
     button.setAttribute("aria-label", label);
     button.title = label;
   },
-  sessionMapFailed() {
+  reloadSessionMap() {
+    lastMapPlacement = "";
+    syncSessionMapPlacement();
+  },
+  sessionMapFailed(loginFailed) {
     const status = document.querySelector("[data-session-map-status]");
-    if (status) status.title = "Не удалось загрузить карту. Проверьте подключение.";
+    if (status) {
+      status.textContent = loginFailed ? "Не удалось войти на карту через Companion." : "Не удалось загрузить карту. Проверьте подключение.";
+      status.parentElement.querySelector('[data-command="retrySessionMap"]').hidden = false;
+    }
   },
   receivePerformancePlacement(placement) {
     if (!state?.dayZ?.settings?.Performance) return;

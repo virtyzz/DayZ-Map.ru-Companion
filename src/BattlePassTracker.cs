@@ -17,7 +17,7 @@ internal sealed class BattlePassTracker
         if (!settings.ContainsPage(page)) return new(false, "Эта страница не настроена для сканирования.", 0);
         var screen = MonitorInfo.ResolveScreen(settings.MonitorDeviceName);
         var zones = GetTaskZones(settings, page);
-        using var screenshot = Capture(screen.Bounds);
+        using var screenshot = await OcrScreenshot.CaptureAsync(screen.Bounds, ct);
         if (settings.SaveDebugScreenshot)
         {
             using var debug = (Bitmap)screenshot.Clone();
@@ -51,18 +51,18 @@ internal sealed class BattlePassTracker
         return new(true, $"Считано заданий: {tasks.Count}.", tasks.Count);
     }
 
-    public void CreateZonesPreview(BattlePassSettings settings)
+    public async Task CreateZonesPreviewAsync(BattlePassSettings settings)
     {
         var screen = MonitorInfo.ResolveScreen(settings.MonitorDeviceName);
-        using var screenshot = Capture(screen.Bounds);
+        using var screenshot = await OcrScreenshot.CaptureAsync(screen.Bounds);
         DrawDebugZones(screenshot, GetTaskZones(settings, settings.CapturePage));
         store.SaveDebugScreenshot(screenshot);
     }
 
-    public Bitmap CaptureCalibrationImage(BattlePassSettings settings)
+    public Task<Bitmap> CaptureCalibrationImageAsync(BattlePassSettings settings)
     {
         var screen = MonitorInfo.ResolveScreen(settings.MonitorDeviceName);
-        return Capture(screen.Bounds);
+        return OcrScreenshot.CaptureAsync(screen.Bounds);
     }
 
     private static List<BattlePassOcrTaskZones> GetTaskZones(BattlePassSettings settings, BattlePassPage page)
@@ -97,14 +97,6 @@ internal sealed class BattlePassTracker
         using var background = new SolidBrush(Color.FromArgb(200, pen.Color));
         graphics.FillRectangle(background, bounds.Left, bounds.Top, labelSize.Width + 10, labelSize.Height + 4);
         graphics.DrawString(label, font, Brushes.Black, bounds.Left + 5, bounds.Top + 2);
-    }
-
-    private static Bitmap Capture(Rectangle bounds)
-    {
-        var image = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
-        using var graphics = Graphics.FromImage(image);
-        graphics.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size);
-        return image;
     }
 
     private static Bitmap CropRelative(Bitmap source, BattlePassOcrZone zone)

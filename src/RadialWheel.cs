@@ -17,9 +17,26 @@ internal sealed class RadialSettings
     public int OffsetY { get; set; }
     public int Diameter { get; set; }
     public string Mode { get; set; } = "mouse";
+    public bool UseOverviewProfile { get; set; }
     public Dictionary<string, string> Profiles { get; set; } = new();
     public string[] Labels { get; set; } = Defaults();
+    public string[] Types { get; set; } = [];
     public static string[] Defaults() => ["Авто", "Опасность", "Клад", "Сбор", "Метка", "Смерть", "Тайник", "База"];
+
+    // Older configurations stored only the label. Resolve it once on load.
+    internal static MapMarkerType LegacyMarker(string label)
+    {
+        var type = label switch
+        {
+            "Опасность" => "triangle", "Клад" => "star", "Сбор" => "flag", "Метка" => "default",
+            "Смерть" => "skull", "Тайник" => "camp", "База" => "home", _ => null
+        };
+        return MapMarkerType.All.FirstOrDefault(m => type == null ? m.Name == label : m.Id == type)
+            ?? MapMarkerType.All.Single(m => m.Id == "default");
+    }
+
+    public MapMarkerType MarkerAt(int index) =>
+        MapMarkerType.All.FirstOrDefault(m => m.Id == Types?.ElementAtOrDefault(index)) ?? LegacyMarker(Labels[index]);
 
     public void Normalize()
     {
@@ -37,11 +54,12 @@ internal sealed class RadialSettings
         Colors = colors;
         var labels = Defaults();
         for (int i = 0; i < Math.Min(8, Labels?.Length ?? 0); i++)
-            if (Labels![i]?.Trim() is { Length: > 0 and <= 24 } name) labels[i] = name;
+            if (Labels![i]?.Trim() is { Length: > 0 and <= 300 } name) labels[i] = name;
         Labels = labels;
+        Types = Enumerable.Range(0, labels.Length).Select(i => MarkerAt(i).Id).ToArray();
     }
 
-    public RadialSettings Clone() => new() { Enabled = Enabled, Key = Key, Binding = Binding.Clone(), Colors = [.. Colors], Diameter = Diameter, OffsetX = OffsetX, OffsetY = OffsetY, Mode = Mode, Labels = [.. Labels], Profiles = new(Profiles) };
+    public RadialSettings Clone() => new() { Enabled = Enabled, Key = Key, Binding = Binding.Clone(), Colors = [.. Colors], Diameter = Diameter, OffsetX = OffsetX, OffsetY = OffsetY, Mode = Mode, Labels = [.. Labels], Types = [.. Types], UseOverviewProfile = UseOverviewProfile, Profiles = new(Profiles) };
 }
 
 internal sealed class RadialWheel : Form
@@ -56,7 +74,9 @@ internal sealed class RadialWheel : Form
     private bool previewOnly;
     private string message = "";
     private long selectionId;
-    public Func<RadialSettings, int, Task<string>>? SaveMarker { get; set; }
+    private Task<WheelDestination>? destination;
+    public Func<RadialSettings, Task<WheelDestination>>? ResolveDestination { get; set; }
+    public Func<RadialSettings, int, WheelDestination?, Task<string>>? SaveMarker { get; set; }
     private long deadline;
     private int selected = -1, scroll;
     private double dx, dy;
@@ -169,10 +189,13 @@ internal sealed class RadialWheel : Form
         timer.Start();
         try
         {
+            destination = ResolveDestination?.Invoke(settings);
             Draw();
             // Form.TopMost can activate the window during handle creation.
             SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x13); // no move, size or activation
             Show();
+            if (destination is { IsCompletedSuccessfully: false } pending)
+                _ = RefreshDestinationAsync(selectionId, pending);
             if (FocusMode)
             {
                 Activate();
@@ -194,6 +217,13 @@ internal sealed class RadialWheel : Form
             AppRuntimeLog.Error("Wheel could not open", ex);
             Finish(false);
         }
+    }
+
+    private async Task RefreshDestinationAsync(long id, Task<WheelDestination> pending)
+    {
+        try { await pending; }
+        catch (Exception ex) { AppRuntimeLog.Error("Wheel destination lookup failed", ex); }
+        if (!IsDisposed && id == selectionId && target != IntPtr.Zero && !notice) Draw();
     }
 
     private void Finish(bool confirm)
@@ -229,7 +259,9 @@ internal sealed class RadialWheel : Form
         string result;
         try
         {
-            result = SaveMarker == null ? "Отправка недоступна" : await SaveMarker(settings, index);
+            var displayed = destination == null ? null : await destination;
+            if (IsDisposed || id != selectionId || !notice || target == IntPtr.Zero) return;
+            result = SaveMarker == null ? "Отправка недоступна" : await SaveMarker(settings, index, displayed);
         }
         catch (DayZCompanionException ex) { result = ex.Message; }
         catch (Exception ex)
@@ -252,7 +284,9 @@ internal sealed class RadialWheel : Form
 
     private void Draw()
     {
-        using var bitmap = WheelRenderer.Render(Width, settings, selected, notice, message, previewOnly);
+        var displayed = destination == null ? null : destination.IsCompletedSuccessfully ? destination.Result
+            : new WheelDestination("", "", "Карта и профиль", null, destination.IsCompleted ? "Недоступны" : "Загрузка…");
+        using var bitmap = WheelRenderer.Render(Width, settings, selected, notice, message, previewOnly, destination: displayed);
         LayeredWindowBitmap.Apply(this, bitmap);
     }
 

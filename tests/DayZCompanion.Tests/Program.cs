@@ -33,7 +33,10 @@ if (args.Length == 2 && args[0] == "--preview-performance")
 
 var tests = new (string Name, Action Run)[]
 {
+    ("OCR screenshot coordinates", OverlayWindowTests.OcrCoordinates),
+    ("OCR screenshot under map overlay", OverlayWindowTests.OcrUnderMap),
     ("GPS optimization buffers and noise", GpsOptimizationTests.Buffers),
+    ("GPS optimization live map delivery", () => GpsOptimizationTests.MapFeed().GetAwaiter().GetResult()),
     ("GPS optimization checkpoints", GpsOptimizationTests.Checkpoints),
     ("GPS optimization glyph cache", GpsOptimizationTests.Glyphs),
     ("GPS optimization persistent OCR", GpsOptimizationTests.Worker),
@@ -41,6 +44,7 @@ var tests = new (string Name, Action Run)[]
     ("Live layout anchors and layered window", OverlayWindowTests.LiveLayout),
     ("Radial wheel selection and persistence", OverlayWindowTests.WheelSettings),
     ("Radial wheel cloud delivery", WheelDeliveryTests.Run),
+    ("GPS LBmaster clipboard and precise wheel marker", WheelDeliveryTests.ClipboardPosition),
     ("Radial wheel four preview windows", OverlayWindowTests.WheelPreview),
     ("Editor renders all tabs with and without a connected map", EditorRenderingTests.AllTabsRender),
     ("Editor maximization fits the monitor working area", EditorRenderingTests.MaximizedWindowFitsWorkingArea),
@@ -942,7 +946,7 @@ static void PlayerPositionBridgeUpserts()
     bridge.SetSession(new TreasureDestinationSession("12345678901234567890", DateTimeOffset.UtcNow, [new TreasureMapOption("cherno", "Chernarus", 15360, 15360)], [new TreasureProfileOption("cherno", "p1", "Main", true, "Me", "player", "#3498db")]));
     var settings = new PlayerPositionTrackingSettings { MapId = "cherno", ProfileId = "p1", TrackingId = "tracking", MarkerUid = "marker" };
     bridge.SetTrackingEnabled(true);
-    var notifiedPositions = new List<int>();
+    var notifiedPositions = new List<double>();
     bridge.PositionQueued += () => notifiedPositions.Add(bridge.GetLatestPosition()!.X);
     bridge.Queue(settings, new PlayerPosition(1, 2, 3, DateTimeOffset.UtcNow));
     Equal(1d, bridge.GetLatestPosition()!.IntervalSeconds, "the one-second default was not preserved through normalization and delivery");
