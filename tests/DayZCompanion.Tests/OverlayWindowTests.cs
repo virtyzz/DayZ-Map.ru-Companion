@@ -83,7 +83,9 @@ internal static class OverlayWindowTests
         using var game = new System.Windows.Forms.Form { ClientSize=size };
         game.Show();
         var area=game.RectangleToScreen(game.ClientRectangle);
-        using var layout = new LiveLayoutForm(area,game.Handle,new AppConfig(),new BattlePassSettings {Left=740,Top=0,Height=410},
+        // Windows can constrain the game client to the runner's desktop size.
+        corner.X = area.Width - corner.Width;
+        using var layout = new LiveLayoutForm(area,game.Handle,new AppConfig(),new BattlePassSettings {Left=corner.Left,Top=corner.Top,Width=corner.Width,Height=corner.Height},
             new BattlePassSnapshot(),[],new PerformanceSettings(),new PerformanceSnapshot(),Piece.Tasks);
         bool shown=false;
         layout.Shown += (_,_)=>shown=true;
@@ -101,13 +103,14 @@ internal static class OverlayWindowTests
         PostMessage(layout.Handle,0x100,0x27,0);
         PumpUntil(()=>!layout.Changed(Piece.Tasks));
         static nint At(int x,int y) => (y<<16)|x;
-        PostMessage(layout.Handle,0x201,1,At(1096,406));
-        PostMessage(layout.Handle,0x200,1,At(1160,466));
-        PostMessage(layout.Handle,0x202,0,At(1160,466));
+        var dragEnd = At(corner.Right+60,corner.Bottom+56);
+        PostMessage(layout.Handle,0x201,1,At(corner.Right-4,corner.Bottom-4));
+        PostMessage(layout.Handle,0x200,1,dragEnd);
+        PostMessage(layout.Handle,0x202,0,dragEnd);
         PumpUntil(()=>layout.Changed(Piece.Tasks));
         var tasks=new BattlePassSettings();
         layout.ApplyTo(new AppConfig(),tasks,new PerformanceSettings());
-        if (tasks.Left!=740 || tasks.Width!=360 || tasks.Height!=470) throw new Exception("Mouse drag shifted tasks");
+        if (tasks.Left!=corner.Left || tasks.Width!=360 || tasks.Height!=470) throw new Exception("Mouse drag shifted tasks");
         layout.Hide();
     },"Live layout failed");
 
