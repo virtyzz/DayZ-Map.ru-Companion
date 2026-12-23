@@ -42,7 +42,7 @@ internal sealed class RadialSettings
     {
         Profiles ??= new();
         if (Key is < 1 or > 12) Key = 4;
-        if (Mode is not ("mouse" or "scroll" or "keys" or "focus")) Mode = "mouse";
+        if (Mode is not ("mouse" or "scroll" or "keys")) Mode = "mouse";
         if (!Binding.TryGetKeys(out var key) || key is Keys.Escape or Keys.ControlKey or Keys.Menu or Keys.ShiftKey or Keys.LWin or Keys.RWin || (int)key is < 1 or > 254)
             Binding.Enabled = false;
         Diameter = Diameter == 0 ? 0 : Math.Clamp(Diameter, 260, 1000);
@@ -80,21 +80,18 @@ internal sealed class RadialWheel : Form
     private long deadline;
     private int selected = -1, scroll;
     private double dx, dy;
-    private Point oldCursor;
     private int Trigger => settings.Binding.TryGetKeys(out var key) ? (int)key : 0;
     private bool ModifiersMatch() => Down(17) == settings.Binding.Control && Down(18) == settings.Binding.Alt
         && Down(16) == settings.Binding.Shift && (Down(91) || Down(92)) == settings.Binding.Win;
     // WinForms queries CreateParams before the derived constructor runs.
-    private bool FocusMode => settings?.Mode == "focus";
-    protected override bool ShowWithoutActivation => !FocusMode;
+    protected override bool ShowWithoutActivation => true;
     protected override CreateParams CreateParams
     {
         get
         {
             var p = base.CreateParams;
-            // Layered tool window. Only cursor mode takes focus and hit tests.
             p.ExStyle |= 0x80000 | 0x80;
-            if (!FocusMode) p.ExStyle |= 0x08000000 | 0x20;
+            p.ExStyle |= 0x08000000 | 0x20;
             return p;
         }
     }
@@ -117,9 +114,7 @@ internal sealed class RadialWheel : Form
     public void Configure(RadialSettings next)
     {
         Finish(false);
-        var recreate = FocusMode != (next.Mode == "focus");
         settings = next.Clone();
-        if (recreate && IsHandleCreated) RecreateHandle();
         held = Down(Trigger);
         timer.Enabled = settings.Enabled;
     }
@@ -143,7 +138,7 @@ internal sealed class RadialWheel : Form
                 Open(game.Handle, false);
             return;
         }
-        if (foreground() != (FocusMode && !notice ? Handle : target)
+        if (foreground() != target
             || Down(27) || (Down(18) && !settings.Binding.Alt) || Environment.TickCount64 >= deadline
             || !IsWindowVisible(target) || IsIconic(target))
         {
@@ -152,12 +147,7 @@ internal sealed class RadialWheel : Form
         }
         if (notice) return;
         if (down && ModifiersMatch()) waiting = false;
-        if (FocusMode)
-        {
-            var point = Cursor.Position;
-            SelectSector(Sector(point.X - Left - Width / 2, point.Y - Top - Height / 2, Width * .22));
-        }
-        else if (settings.Mode == "keys")
+        if (settings.Mode == "keys")
         {
             for (int i = 0; i < 8; i++)
                 if ((Trigger != 49+i && Down(49 + i)) || (Trigger != 97+i && Down(97 + i))) SelectSector(i);
@@ -185,7 +175,6 @@ internal sealed class RadialWheel : Form
         Bounds = new Rectangle(
             bounds.Left + Math.Clamp((bounds.Width-size)/2 + (preview ? 0 : settings.OffsetX), 0, bounds.Width-size),
             bounds.Top + Math.Clamp((bounds.Height-size)/2 + (preview ? 0 : settings.OffsetY), 0, bounds.Height-size), size, size);
-        oldCursor = Cursor.Position;
         timer.Start();
         try
         {
@@ -196,13 +185,7 @@ internal sealed class RadialWheel : Form
             Show();
             if (destination is { IsCompletedSuccessfully: false } pending)
                 _ = RefreshDestinationAsync(selectionId, pending);
-            if (FocusMode)
-            {
-                Activate();
-                if (foreground() != Handle) { Finish(false); return; }
-                if (GetForegroundWindow() == Handle) Cursor.Position = new Point(Left + Width/2, Top + Height/2);
-            }
-            else if (settings.Mode is "mouse" or "scroll")
+            if (settings.Mode is "mouse" or "scroll")
             {
                 capturing = RegisterMouse(0x100, Handle);
                 if (!capturing)
@@ -231,15 +214,6 @@ internal sealed class RadialWheel : Form
         if (target == IntPtr.Zero) return;
         if (capturing) RegisterMouse(1, IntPtr.Zero);
         capturing = false;
-        if (FocusMode && !notice && foreground() == Handle)
-        {
-            if (GetForegroundWindow() == Handle)
-            {
-                Cursor.Position = oldCursor;
-                SetForegroundWindow(target);
-            }
-            else SetActiveWindow(target);
-        }
         if (confirm && selected >= 0 && !notice)
         {
             notice = true;
@@ -374,8 +348,6 @@ internal sealed class RadialWheel : Form
     [DllImport("user32.dll")] private static extern uint GetRawInputData(IntPtr data, uint command, out RawMouse value, ref uint size, uint header);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr handle);
-    [DllImport("user32.dll")] private static extern IntPtr SetActiveWindow(IntPtr handle);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr handle);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr handle);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr handle, IntPtr after, int x, int y, int w, int h, uint flags);

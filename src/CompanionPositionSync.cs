@@ -106,7 +106,9 @@ internal sealed class CompanionPositionSync : IDisposable
         }
 
         var server = getServer();
-        var valid = update is not null && update.MeasuredAt >= accountChangedAt && IsCurrentMeasurement(update, now, server);
+        var valid = update is not null &&
+            (update.Visibility == "private" || PlayerPositionTrackingSettings.ValidNickname(update.Template.Name)) &&
+            update.MeasuredAt >= accountChangedAt && IsCurrentMeasurement(update, now, server);
         if (stream is not null && (!valid || connection != server.ConnectionId || (lastSent is not null && !SameAudience(lastSent, update!))))
         {
             await WithdrawAsync(token);

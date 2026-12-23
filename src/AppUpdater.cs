@@ -78,7 +78,7 @@ internal static class AppUpdater
         var eventName = @"Local\DayZCompanionUpdate." + Guid.NewGuid().ToString("N");
         using var ready = new EventWaitHandle(false, EventResetMode.ManualReset, eventName);
         var plan = new UpdatePlan(parent.Id, parent.StartTime.ToUniversalTime().Ticks, installer, sha256, original,
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), AppIdentity.DisplayName, "DayZMapCompanion.exe"), eventName);
+            InstalledExecutable(), eventName);
         var planPath = Path.Combine(directory, "update.json");
         await File.WriteAllTextAsync(planPath, JsonSerializer.Serialize(plan));
         var start = new ProcessStartInfo(host) { UseShellExecute = false, WorkingDirectory = directory };
@@ -87,6 +87,16 @@ internal static class AppUpdater
         using var process = Process.Start(start) ?? throw new IOException("Не удалось открыть окно обновления.");
         if (!await Task.Run(() => ready.WaitOne(TimeSpan.FromSeconds(20))))
             throw new IOException("Окно обновления не ответило. Companion продолжает работать.");
+    }
+
+    private static string InstalledExecutable()
+    {
+        using var root = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64);
+        using var key = root.OpenSubKey(@"Software\DayZMapRuCompanion");
+        var directory = key?.GetValue("InstallDir") as string;
+        if (string.IsNullOrWhiteSpace(directory) || !Path.IsPathFullyQualified(directory))
+            directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), AppIdentity.DisplayName);
+        return Path.Combine(directory, "DayZMapCompanion.exe");
     }
 
     internal static ProcessStartInfo InstallerStart(string installer)

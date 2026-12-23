@@ -32,28 +32,33 @@ internal sealed class ConfigStore
         }
     }
 
-    public AppConfig Load()
-    {
-        if (!File.Exists(configPath))
-        {
-            var defaults = new AppConfig();
-            defaults.Normalize();
-            SaveAtomic(defaults);
-            return defaults;
-        }
+    internal ConfigStore(string path) => configPath = path;
 
+    public bool UsedDefaults { get; private set; }
+
+    public AppConfig Load() => Load(StartupManager.IsRegistered);
+
+    internal AppConfig Load(Func<bool> isRegistered)
+    {
+        UsedDefaults = false;
         try
         {
             var json = File.ReadAllText(configPath);
-            var config = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions) ?? new AppConfig();
+            var config = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions) ?? throw new JsonException("Empty configuration");
             var resetScanBattlePassHotkey = !config.ScanBattlePassHotkeyResetApplied;
             config.Normalize();
-            if (resetScanBattlePassHotkey) SaveAtomic(config);
+            if (resetScanBattlePassHotkey)
+            {
+                try { SaveAtomic(config); }
+                catch (Exception ex) { AppRuntimeLog.Error("Could not save migrated settings", ex); }
+            }
             return config;
         }
-        catch
+        catch (Exception ex)
         {
-            var config = new AppConfig();
+            UsedDefaults = true;
+            if (ex is not FileNotFoundException) AppRuntimeLog.Error("Could not read Companion settings", ex);
+            var config = new AppConfig { StartWithWindows = isRegistered() };
             config.Normalize();
             return config;
         }

@@ -15,6 +15,16 @@ internal sealed class PlayerPositionTrackingSettings
     public string Visibility { get; set; } = "private";
     public bool AutoSelectMap { get; set; } = true;
     public string MarkerName { get; set; } = "Я";
+    internal string? RequestedVisibility { get; private set; }
+
+    internal static bool ValidNickname(string? value)
+    {
+        var name = value?.Trim() ?? "";
+        return name.EnumerateRunes().Count() is >= 2 and <= 32 &&
+            !name.Contains('@') && !name.Any(char.IsControl) &&
+            name.EnumerateRunes().Any(r => System.Text.Rune.IsLetterOrDigit(r));
+    }
+
     public string MarkerType { get; set; } = "player";
     // This belongs solely to the transient live overlay.  It is deliberately
     // independent from the map's regular marker types and profile data.
@@ -66,7 +76,17 @@ internal sealed class PlayerPositionTrackingSettings
         LabelContent = "name";
         X = Math.Clamp(X, 0, 1); Y = Math.Clamp(Y, 0, 1);
         Width = Math.Clamp(Width, 0, 1 - X); Height = Math.Clamp(Height, 0, 1 - Y);
-        MarkerName = (MarkerName ?? "").Trim()[..Math.Min((MarkerName ?? "").Trim().Length, 300)];
+        MarkerName = (MarkerName ?? "").Trim();
+        if (ValidNickname(MarkerName)) RequestedVisibility = null;
+        else
+        {
+            if (Visibility != "private")
+            {
+                RequestedVisibility = Visibility;
+                Visibility = "private";
+            }
+            if (MarkerName.Length == 0) MarkerName = "Я";
+        }
         MarkerType = string.IsNullOrWhiteSpace(MarkerType) ? "player" : MarkerType.Trim();
         IndicatorShape = PlayerPositionIndicatorShapes.Normalize(IndicatorShape);
         if (!System.Text.RegularExpressions.Regex.IsMatch(MarkerColor ?? "", "^#[0-9a-fA-F]{6}$")) MarkerColor = "#3498db";

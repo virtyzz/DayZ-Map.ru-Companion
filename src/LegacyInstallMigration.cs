@@ -63,7 +63,17 @@ internal static class LegacyInstallMigration
         {
             var state = File.Exists(StatePath) ? JsonSerializer.Deserialize<State>(File.ReadAllText(StatePath)) : null;
             using var startup = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-            if (state?.Startup == true || startup?.GetValue(AppIdentity.StartupValueName) is not null || startup?.GetValue(AppIdentity.LegacyStartupValueName) is not null) StartupManager.SetEnabled(true);
+            var migratingStartup = state?.Startup == true || startup?.GetValue(AppIdentity.LegacyStartupValueName) is not null;
+            if (migratingStartup)
+            {
+                // Keep the first normal launch from undoing the migrated Run entry.
+                var store = new ConfigStore();
+                var config = store.Load();
+                config.StartWithWindows = true;
+                store.SaveAtomic(config);
+            }
+            if (migratingStartup || startup?.GetValue(AppIdentity.StartupValueName) is not null)
+                StartupManager.SetEnabled(true);
             var commonShortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), AppIdentity.DisplayName + ".lnk");
             if (state?.DesktopIcon == true && !File.Exists(commonShortcut))
                 UpdateShortcut(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppIdentity.DisplayName + ".lnk"));

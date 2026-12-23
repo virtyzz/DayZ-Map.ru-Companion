@@ -1343,8 +1343,9 @@ internal sealed partial class EditorForm : Form
             },
             account = new { lastSync = account?.LastSync, user = account?.User, busy = accountActionName, emailCodeRequested = emailChallenge is not null, feedback = accountFeedback ?? account?.ConnectionError, connectionError = account?.ConnectionError },
             treasures = new { captures = PrepareTreasureCapturesForView(), destination = account is null ? treasureMapBridge.GetSession() : account.Session is { } signedIn ? account.GetDestinations(signedIn.User.Id, includeOfflineMaps: true) : null, selecting = treasureCaptureInProgress, processing = treasureCaptureService.Processing, sending = treasureSending, creatingProfile = treasureProfileCreating, queued = treasureCaptureService.Queued, feedback = account is null ? treasureMapBridge.GetDeliveryFeedback() ?? treasureFeedback : treasureFeedback },
-            playerPosition = new { settings = dayZSettings.PlayerPositionTracking, destination = playerPositionMapBridge.GetSession(), feedback = playerPositionMapBridge.GetFeedback(), diagnostics = playerPositionCaptureService.GetDiagnostics() },
+            playerPosition = new { requestedVisibility = dayZSettings.PlayerPositionTracking.RequestedVisibility, settings = dayZSettings.PlayerPositionTracking, destination = playerPositionMapBridge.GetSession(), feedback = playerPositionMapBridge.GetFeedback(), diagnostics = playerPositionCaptureService.GetDiagnostics() },
             hotkeyErrors = config.HotkeyRegistrationErrors,
+            startupWarning = StartupManager.Warning,
             gameArea = GameWindowActivity.GetVisibleDayZWindow()?.ClientBounds,
             wheelDefaults = RadialSettings.Defaults(),
             monitors = MonitorInfo.GetAll().Select(monitor => new
@@ -2032,6 +2033,9 @@ input[type="color"] {
   gap: 6px 14px;
   min-width: 0;
 }
+.nickname-actions { display: flex; align-items: center; gap: 12px; margin-left: auto; min-width: 0; }
+.nickname-actions [data-position-name] { overflow-wrap: anywhere; }
+.nickname-actions button { flex: none; }
 .compact-stack { display: grid; gap: 7px; min-width: 0; }
 .compact-settings .compact-row :is(input:not([type="checkbox"]), select) { margin-left: auto; }
 .compact-settings .compact-row input[type="text"] { width: min(100%, 250px); }
@@ -2918,7 +2922,6 @@ function renderWheel() {
     ["mouse", "Движение мыши", "Сдвиньте мышь в сторону сектора. Камера в игре может повернуться."],
     ["scroll", "Колёсико мыши", "Прокручивайте колесо для перехода между секторами. Игра тоже может реагировать на прокрутку."],
     ["keys", "Клавиатура", "Выберите сектор цифрой 1–8 или NumPad 1–8. Ноль снимает выбор. Возможна активация быстрых слотов игры."],
-    ["focus", "Курсор с передачей фокуса", "Наведите курсор на сектор. Игра временно потеряет фокус и может свернуться. Лучше использовать окно без рамки."],
   ];
   const options = (values, current) => values.map(([value, name]) =>
     `<option value="${escapeHtml(String(value))}" ${value === current ? "selected" : ""}>${escapeHtml(name)}</option>`).join("");
@@ -2969,6 +2972,7 @@ function renderGeneral() {
       ${renderOverlayCamera(map)}
     </div>
     ${settingRow("Запускать вместе с Windows", `<input type="checkbox" ${state.config.StartWithWindows ? "checked" : ""} data-general-check="StartWithWindows">`)}
+    ${state.startupWarning ? `<div role="alert">${escapeHtml(state.startupWarning)}</div>` : ""}
     ${settingRow("Запускать свёрнутым в трей", `<input type="checkbox" ${state.config.StartMinimizedToTray ? "checked" : ""} data-general-check="StartMinimizedToTray">`)}
     <div class="actions"><button class="action danger" data-command="exitApplication">Выйти из приложения</button></div>`;
 }
@@ -3324,7 +3328,13 @@ function renderPlayerPosition(settingsOnly = false) {
     </div>
     <div class="field">${renderOverlayCamera(state.dayZ.settings.MapOverlay)}</div>
     <div class="field" data-position-marker-block>
-      <label class="compact-row">Имя маркера <input data-position-name type="text" value="${escapeHtml(s.MarkerName || "")}" placeholder="Подпись маркера"></label>
+      <div class="compact-row">
+        <span>Игровой ник</span>
+        <div class="nickname-actions">
+          <span data-position-name>${escapeHtml(s.MarkerName || "Я")}</span>
+          <button class="action" type="button" data-edit-nickname>Изменить ник</button>
+        </div>
+      </div>
       <label class="compact-row">Цвет индикатора <input class="treasure-color-picker" data-position-color type="color" value="${escapeHtml(s.MarkerColor || "#3498db")}"></label>
       <label class="compact-row">Фигура индикатора <select data-position-shape>${shapeOptions}</select></label>
       <label class="compact-row">Размер маркера, пикселей <input class="number" data-position-size type="number" min="16" max="48" step="1" value="${s.MarkerSize ?? 32}"></label>
@@ -4230,7 +4240,6 @@ function bindEditorEvents() {
     ProfileIds: profileOptions.length
       ? profileOptions.filter(input => input.checked).map(input => input.value)
       : (state.playerPosition?.settings?.ProfileIds || []),
-    MarkerName: document.querySelector("[data-position-name]")?.value ?? state.playerPosition?.settings?.MarkerName ?? "",
     MarkerType: "player",
     IndicatorShape: document.querySelector("[data-position-shape]")?.value ?? state.playerPosition?.settings?.IndicatorShape ?? "triangle",
     MarkerColor: document.querySelector("[data-position-color]")?.value ?? state.playerPosition?.settings?.MarkerColor ?? "#3498db",
@@ -4260,10 +4269,16 @@ function bindEditorEvents() {
   };
   document.querySelectorAll("[data-position-enabled], [data-position-paused], [data-position-center], [data-position-keep-zoom]").forEach(input => input.addEventListener("change", () => savePlayerPositionSettings(true)));
   document.querySelectorAll("[data-position-interval], [data-position-zoom], [data-position-size]").forEach(input => input.addEventListener("change", () => savePlayerPositionSettings(true)));
-  document.querySelector("[data-position-name]")?.addEventListener("input", debouncePlayerPositionSettings);
+  document.querySelector("[data-edit-nickname]")?.addEventListener("click", () => editPositionNickname());
   document.querySelector("[data-position-color]")?.addEventListener("input", debouncePlayerPositionSettings);
   document.querySelector("[data-position-shape]")?.addEventListener("change", () => savePlayerPositionSettings());
-  document.querySelector("[data-position-visibility]")?.addEventListener("change", () => savePlayerPositionSettings(true));
+  document.querySelector("[data-position-visibility]")?.addEventListener("change", event => {
+    const target = event.target.value;
+    if (target !== "private" && !validPositionNickname(state.playerPosition.settings.MarkerName)) {
+      event.target.value = "private";
+      editPositionNickname(target);
+    } else savePlayerPositionSettings(true);
+  });
   document.querySelectorAll("[data-position-profile]").forEach(input => input.addEventListener("change", () => savePlayerPositionSettings(true, true)));
   syncTreasureCaptureLayout();
   document.querySelectorAll("[data-treasure-select]").forEach(button => button.addEventListener("click", () => {
@@ -4588,6 +4603,7 @@ document.addEventListener("click", event => {
   closeSessionMarkerMenu();
   if (event.target.closest("#nav-toggle")) {
     collapsed = !collapsed;
+    update(c => c.Interface.SidebarCollapsed = collapsed, {render:false});
     expandNavForTab(primaryTab(activeTab));
     renderSidebar();
     syncSessionMapPlacement();
@@ -4800,6 +4816,7 @@ window.DayZMapCompanion = {
   receiveState(next) {
     const previous = state;
     next.interfaceData ??= {};
+    collapsed = next.config.Interface?.SidebarCollapsed ?? true;
     next.account ??= {};
     observeChanges(previous,next);
     if (!previous && !next.openTab && (pageNames[next.config.Interface?.Home] || next.config.Interface?.Home === "image")) selectEditorTab(next.config.Interface.Home);
@@ -4820,6 +4837,8 @@ window.DayZMapCompanion = {
     }
     const needsRender = renderDataChanged(previous, next) || wasDayZStatusPending || !!next.openTab;
     state = next;
+    if (!previous && next.playerPosition?.requestedVisibility && next.playerPosition.settings.Enabled)
+      editPositionNickname(next.playerPosition.requestedVisibility);
     refreshLive();
     if (next.openTab) {
       selectEditorTab(next.openTab);

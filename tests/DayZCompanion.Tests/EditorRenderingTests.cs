@@ -252,7 +252,7 @@ internal static class EditorRenderingTests
                         settings.PlayerPositionTracking.MapId = connected ? "cherno" : "";
                         var payload = new
                         {
-                            config, version = "0.11.0", defaults = CrosshairProfile.Default(), wheelDefaults = RadialSettings.Defaults(), openTab = connected ? "player-position" : null,
+                            config, version = "0.11.1", defaults = CrosshairProfile.Default(), wheelDefaults = RadialSettings.Defaults(), openTab = connected ? "player-position" : null,
                             dayZ = new { settings, status = new DayZCompanionStatus("Fixture", null, null, false, null, [], "", false, "", []) },
                             performance = new PerformanceSnapshot(), performanceDefaults = new PerformanceSettings(),
                             battlePass = new { settings = battlePassSettings, snapshot = new BattlePassSnapshot(), manualTasks = Array.Empty<object>() },
@@ -305,6 +305,7 @@ internal static class EditorRenderingTests
                             if (activeTab !== "crosshair" || !document.querySelector('[data-settings-disclosure="crosshair-dot"]').open)
                                 throw new Error("Search did not reveal the slider");
                             document.querySelector("#nav-toggle").click();
+                            if (prefs().SidebarCollapsed !== false) throw new Error("Expanded sidebar preference missing");
                             const oldLength = profile().Length;
                             updateProfile(p=>p.Length=57);
                             actions.undo();
@@ -351,7 +352,7 @@ internal static class EditorRenderingTests
                             const markerGroup = document.querySelector('#nav [data-tab="dayz"]').closest('.nav-group');
                             markerGroup.querySelector('[data-tab="wheel"]').click();
                             if (document.querySelector('[data-wheel-slot]') || !document.querySelector('.wheel-grid [data-wheel-reset]') ||
-                                document.querySelector('[data-wheel-mode]').options.length !== 4)
+                                Array.from(document.querySelector('[data-wheel-mode]').options, o => o.value).join(',') !== 'mouse,scroll,keys')
                                 throw new Error('Missing wheel controls');
                             if (document.querySelectorAll('[data-slice]').length !== 8) throw new Error('Missing interactive dial');
                             for (const slice of document.querySelectorAll('[data-slice]')) {
@@ -641,8 +642,24 @@ internal static class EditorRenderingTests
                                 throw new Error('Live position should update without rebuilding the position form');
                             if (state.playerPosition.destination) {
                                 const visibility = document.querySelector('[data-position-visibility]');
+                                visibility.value = 'public';
+                                visibility.dispatchEvent(new Event('change'));
+                                document.querySelector('dialog[open] [data-cancel]').click();
+                                if (state.playerPosition.settings.Visibility !== 'private' || visibility.value !== 'private')
+                                    throw new Error('Cancel enabled public sharing');
                                 visibility.value = 'profiles';
                                 visibility.dispatchEvent(new Event('change'));
+                                const nick = document.querySelector('dialog[open] [data-nickname]');
+                                if (!nick || nick.value || state.playerPosition.settings.Visibility !== 'private')
+                                    throw new Error('Nickname must start empty and sharing must wait');
+                                const saveNick = nick.closest('dialog').querySelector('[data-save]');
+                                nick.value = 'user@mail.ru';
+                                nick.dispatchEvent(new Event('input'));
+                                if (!saveNick.disabled) throw new Error('Email accepted as nickname');
+                                nick.value = ' [DZ] Иван ';
+                                nick.dispatchEvent(new Event('input'));
+                                saveNick.click();
+                                if (state.playerPosition.settings.MarkerName !== '[DZ] Иван') throw new Error('Nickname was not saved');
                                 const checkbox = document.querySelector('[data-position-profile][value="profile"]');
                                 if (!checkbox) throw new Error('The loaded map profile was not displayed');
                                 const box = checkbox.getBoundingClientRect();
@@ -650,6 +667,21 @@ internal static class EditorRenderingTests
                                 if (label.left <= box.right || Math.abs(label.top + label.height / 2 - box.top - box.height / 2) > 1)
                                     throw new Error('The loaded profile name is not aligned with its checkbox');
                             }
+                            window.DayZMapCompanion.openTab('position-settings');
+                            const nickname = document.querySelector('span[data-position-name]');
+                            if (!nickname || nickname.tabIndex >= 0 || nickname.textContent !== state.playerPosition.settings.MarkerName ||
+                                document.querySelector('#pin b').textContent !== nickname.textContent)
+                                throw new Error('Nickname label or preview is incorrect');
+                            nickname.closest('details').open = true;
+                            const editNick = nickname.nextElementSibling;
+                            if (!editNick.matches('[data-edit-nickname]') ||
+                                Math.abs(nickname.getBoundingClientRect().top + nickname.offsetHeight/2 -
+                                    editNick.getBoundingClientRect().top - editNick.offsetHeight/2) > 2)
+                                throw new Error('Nickname and edit button must share a row');
+                            editNick.click();
+                            if (!document.querySelector('dialog[open] [data-nickname]'))
+                                throw new Error('Nickname editor did not open');
+                            document.querySelector('dialog[open] [data-cancel]').click();
                             return { ok: true, tabs: result };
                             } catch (error) { return { ok: false, error: error.stack || String(error) }; } })()
                             """;

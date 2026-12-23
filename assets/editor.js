@@ -199,22 +199,73 @@ function positionPage(p){
 actions.pause=()=>one("[data-position-paused]").click();
 function changeValue(el,value){el.value=value;el.dispatchEvent(new Event("change",{bubbles:true}))}
 actions.visibility=value=>changeValue(one("[data-position-visibility]"),value);
+function validPositionNickname(value){
+  const name=(value||"").trim(), length=Array.from(name).length;
+  return length>=2 && length<=32 && !/[@\p{Cc}]/u.test(name) && /[\p{L}\p{Nd}]/u.test(name);
+}
+function editPositionNickname(target){
+  if(one("dialog[open]"))return;
+  const dialog=document.createElement("dialog");
+  dialog.setAttribute("aria-labelledby","nickname-title");
+  dialog.innerHTML='<h3 id="nickname-title">Укажите игровой никнейм</h3>'+
+    '<div>Этот ник будет виден вам на карте и другим игрокам при передаче позиции. Его можно изменить в настройках позиции.</div>'+
+    '<input type="text" data-nickname aria-label="Игровой никнейм" placeholder="Введите никнейм" autocomplete="off" spellcheck="false">'+
+    '<div class="limit" role="status">От 2 до 32 символов. Добавьте хотя бы одну букву или цифру. Адреса почты и знак @ недопустимы.</div>'+
+    '<div class="cluster"><button class="action" data-cancel>Отмена</button><button class="action primary" data-save></button></div>';
+  const input=one("input",dialog), save=one("[data-save]",dialog);
+  const previous=state.playerPosition.settings.MarkerName;
+  if(validPositionNickname(previous))input.value=previous;
+  if(target){
+    const audience=document.createElement("strong");
+    audience.textContent=target==="public"
+      ?"Вашу позицию и ник увидят все пользователи сайта."
+      :"Вашу позицию и ник увидят участники выбранных профилей.";
+    input.before(audience);
+  }
+  save.textContent=target?"Сохранить и включить":"Сохранить";
+  const validate=()=>save.disabled=!validPositionNickname(input.value);
+  input.oninput=validate;
+  validate();
+  one("[data-cancel]",dialog).onclick=()=>dialog.close();
+  input.onkeydown=e=>{
+    if(e.key==="Enter"&&!e.isComposing){e.preventDefault();save.click()}
+  };
+  save.onclick=()=>{
+    if(!validPositionNickname(input.value))return;
+    clearTimeout(playerPositionSettingsTimer);
+    const settings={...state.playerPosition.settings,MarkerName:input.value.trim()};
+    if(target)settings.Visibility=target;
+    state.playerPosition.settings=settings;
+    state.playerPosition.requestedVisibility=null;
+    post({type:"updatePlayerPositionSettings",settings,selectionChanged:false});
+    dialog.close();
+    render();
+  };
+  dialog.onclose=()=>{
+    dialog.remove();
+    syncSessionMapPlacement();
+  };
+  document.body.append(dialog);
+  dialog.showModal();
+  syncSessionMapPlacement();
+  input.focus();
+}
 function positionPreview(p,ui){
   const block=one("[data-position-marker-block]");
   block.insertAdjacentHTML("afterbegin",`<div class="stage terrain" id="pin"></div>${btn("resetPin","Сбросить оформление")}`);
   function paint(){
     const shape=playerPositionShapes.find(s=>s.id===one("[data-position-shape]").value);
-    one("#pin").innerHTML=`<span style="font-size:${Number(one("[data-position-size]").value)}px;color:${one("[data-position-color]").value};text-shadow:0 2px 3px #000">${esc(shape?.icon)}</span><b>${esc(one("[data-position-name]").value)}</b>`;
+    one("#pin").innerHTML=`<span style="font-size:${Number(one("[data-position-size]").value)}px;color:${one("[data-position-color]").value};text-shadow:0 2px 3px #000">${esc(shape?.icon)}</span><b>${esc(p.MarkerName || "Я")}</b>`;
   }
   block.oninput=paint;paint();
   one("[data-player-position-ocr-result]").insertAdjacentHTML("beforebegin",`<div>Область GPS · ${ui.width?ui.width+" × "+ui.height+" px":"размер доступен при открытой игре"}</div>${ui.gps?`<img style="max-width:100%" alt="Последний снимок GPS" src="${ui.gps}">`:""}`);
 }
 actions.resetPin=()=>{
-  for(const [key,val] of Object.entries({shape:"triangle",size:32,color:"#3498db",name:"Я"}))one(`[data-position-${key}]`).value=val;
+  for(const [key,val] of Object.entries({shape:"triangle",size:32,color:"#3498db"}))one(`[data-position-${key}]`).value=val;
   changeValue(one("[data-position-shape]"),"triangle");render();
 };
 
-let sector=0,markerFilter="",byDistance=false;
+let sector=0,markerFilter="";
 function cloudPanel(list){
   const dest=state.treasures?.destination;
   if(!dest?.Maps?.length||!state.account.user)return "";
@@ -418,7 +469,7 @@ actions.mapSettings=()=>{
 actions.go=tab=>{selectEditorTab(tab);render()};
 function markersPage(add,d){
   if(activeTab==="dayz"){
-    add(panel(`<div class="strip"><input id="filterMarker" type="text" placeholder="Поиск по меткам" value="${esc(markerFilter)}">${btn("sort",byDistance?"По расстоянию ↑":"По названию ↑")}</div><div id="markers" style="max-height:300px;overflow:auto"></div>`));
+    add(panel(`<div class="strip"><input id="filterMarker" type="text" placeholder="Поиск по меткам" value="${esc(markerFilter)}">${btn("sort",prefs().SortMarkersByDistance?"По расстоянию ↑":"По названию ↑")}</div><div id="markers" style="max-height:300px;overflow:auto"></div>`));
     one("#filterMarker").oninput=e=>{markerFilter=e.target.value;listMarkers()};
     const info=one(".settings-workspace .compact-control");
     if(info){info.insertAdjacentHTML("beforebegin",settingsDetails("markers-path","Путь к файлу",info.outerHTML+btn("path","Скопировать путь")));info.remove()}
@@ -430,7 +481,7 @@ function markersPage(add,d){
 }
 const mb=n=>(n/1048576).toFixed(2)+" МБ";
 actions.restore=()=>sendUi("restore",{path:state.dayZ.status.Backups[+one("#backup").value].Path});
-actions.sort=()=>{byDistance=!byDistance;render()};
+actions.sort=()=>{preference("SortMarkersByDistance",!prefs().SortMarkersByDistance)};
 function listMarkers(){
   const d=state.dayZ.status,p=state.playerPosition.settings,live=gps().fresh;
   const list=one("[data-session-markers]");
@@ -441,7 +492,7 @@ function listMarkers(){
     if(!marker){el.hidden=true;return null}
     const distance=Math.round(Math.hypot(marker.X-p.LastX,marker.Z-p.LastZ));
     return {el,marker,distance};
-  }).filter(Boolean).sort((a,b)=>byDistance&&live?a.distance-b.distance:a.marker.Name.localeCompare(b.marker.Name,"ru"));
+  }).filter(Boolean).sort((a,b)=>prefs().SortMarkersByDistance&&live?a.distance-b.distance:a.marker.Name.localeCompare(b.marker.Name,"ru"));
   let visible=0;
   rows.forEach(({el,marker,distance},index)=>{
     el.hidden=!marker.Name.toLowerCase().includes(markerFilter.toLowerCase());
@@ -735,7 +786,7 @@ actions.bulk=()=>{if(bulk.size)post({type:"treasure",action:"clearSelected",ids:
 actions.sent=()=>post({type:"treasure",action:"clearSent"});
 
 
-let hideDone=false,lastTasks=[],category="";
+let lastTasks=[],category="";
 const progress=(value,max)=>`<progress value="${Math.min(max,value)}" max="${Math.max(1,max)}"></progress>`;
 function tasksPage(add){
   const bp=state.battlePass,s=bp.settings;
@@ -777,13 +828,13 @@ function tasksPage(add){
   const tasks=personal?bp.manualTasks.map(t=>({...t,Completed:t.Current>=t.Target,ProgressText:t.Current+" / "+t.Target})):bp.snapshot.Tasks.filter(t=>t.Section===category);
   const completed=tasks.filter(t=>t.Completed).length;
   const percent=tasks.length?Math.round(completed/tasks.length*100):0;
-  const list=tasks.filter(t=>!hideDone||!t.Completed).map(t=>{
+  const list=tasks.filter(t=>!prefs().HideCompletedTasks||!t.Completed).map(t=>{
     const numbers=t.ProgressText?.match(/(\d+)\s*\/\s*(\d+)/);
     const old=lastTasks.find(o=>o.Section===t.Section&&o.Number===t.Number&&o.Slot===t.Slot);
     const badge=personal?"":!old&&lastTasks.length?tag("Новое"):old&&(old.ProgressText!==t.ProgressText||old.Title!==t.Title||old.Completed!==t.Completed)?tag("Изменено"):"";
     return `<div><div class="strip"><b>${esc(t.Title)}</b>${badge}${tag(t.Completed?"Готово":t.ProgressText||"В процессе")}</div><small>${esc(t.PageName)}</small>${numbers?progress(+numbers[1],+numbers[2]):""}</div>`;
   }).join("");
-  add(panel(`<div class="cluster">${[...battlePassSections,{key:"Manual",name:"Личные"}].map(t=>btn("category:"+t.key,t.name,category===t.key?"chosen":"")).join("")}</div><div class="strip"><strong>Выполнено ${completed} из ${tasks.length} · ${percent}%</strong>${btn("done",hideDone?"Показать все":"Скрыть выполненные")}</div>${progress(percent,100)}${list||'<span class="limit">Нет заданий для показа</span>'}<div class="strip">${bp.snapshot.UpdatedAt?"Сканирование · "+stamp(bp.snapshot.UpdatedAt):""}${prefs().LastScan?btn("repeat","Повторить сканирование"):""}</div>`));
+  add(panel(`<div class="cluster">${[...battlePassSections,{key:"Manual",name:"Личные"}].map(t=>btn("category:"+t.key,t.name,category===t.key?"chosen":"")).join("")}</div><div class="strip"><strong>Выполнено ${completed} из ${tasks.length} · ${percent}%</strong>${btn("done",prefs().HideCompletedTasks?"Показать все":"Скрыть выполненные")}</div>${progress(percent,100)}${list||'<span class="limit">Нет заданий для показа</span>'}<div class="strip">${bp.snapshot.UpdatedAt?"Сканирование · "+stamp(bp.snapshot.UpdatedAt):""}${prefs().LastScan?btn("repeat","Повторить сканирование"):""}</div>`));
   one("[data-bp-scan-row]").closest(".field").nextElementSibling.remove();
   for(const row of all("[data-bp-scan-row]")){
     const key=row.dataset.bpScanRow,select=one("select",row);
@@ -795,7 +846,7 @@ function tasksPage(add){
 }
 actions.repeat=()=>all("[data-bp-scan-row]").find(el=>el.dataset.bpScanRow===prefs().LastScan)?.querySelector("button").click();
 actions.category=k=>preference("TaskCategory",k);
-actions.done=()=>{hideDone=!hideDone;render()};
+actions.done=()=>{preference("HideCompletedTasks",!prefs().HideCompletedTasks)};
 actions.copyScan=()=>{
   const from=one("#from").value,to=one("#to").value;
   if(from!==to&&confirm("Заменить параметры целевой категории и её страниц?"))updateBattlePass(s=>s[to+"Scan"]=clone(s[from+"Scan"]));

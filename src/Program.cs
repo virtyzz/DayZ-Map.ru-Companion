@@ -54,9 +54,24 @@ internal static class Program
 
         try
         {
+            var atSignIn = args is ["--startup"];
+            if (atSignIn)
+            {
+                Directory.SetCurrentDirectory(AppContext.BaseDirectory);
+                AppRuntimeLog.Info("Started at Windows sign-in.");
+            }
             AppUpdater.CleanupCompletedAttempts();
             ApplicationConfiguration.Initialize();
-            using var appContext = new CrosshairApplicationContext();
+            using var appContext = new CrosshairApplicationContext(atSignIn);
+            if (atSignIn)
+            {
+                Application.Idle += OnStartupReady;
+                static void OnStartupReady(object? sender, EventArgs e)
+                {
+                    Application.Idle -= OnStartupReady;
+                    AppRuntimeLog.Info("Windows sign-in: Companion initialized, tray message loop ready.");
+                }
+            }
             if (args.Length == 2 && args[0] == AppUpdater.ReadyArgument)
             {
                 appContext.OpenUpdates();

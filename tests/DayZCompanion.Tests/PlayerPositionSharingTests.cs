@@ -73,7 +73,7 @@ internal static class PlayerPositionSharingTests
             catch (DayZCompanionException) { continue; }
             throw new Exception("Unverified server map accepted");
         }
-        var settings = new PlayerPositionTrackingSettings { MapId = "cherno", ProfileIds = ["one", "one", "two"], Visibility = "profiles" };
+        var settings = new PlayerPositionTrackingSettings { MapId = "cherno", MarkerName = "Игрок", ProfileIds = ["one", "one", "two"], Visibility = "profiles" };
         settings.Normalize();
         var copy = settings.Clone();
         copy.ProfileIds.Clear();
@@ -116,15 +116,29 @@ internal static class PlayerPositionSharingTests
         Check(bridge.GetLatestPosition()?.Visibility == "private", "The measurement lost its private visibility");
         Check(bridge.GetPending(destination.SessionId) is null, "The browser bridge can read a private measurement");
 
+        foreach (var visibility in new[] { "public", "profiles" })
+        foreach (var invalid in new[] { "Я", "", "  ", "user@mail.ru", "x", new string('a', 33) })
+        {
+            var blocked = new PlayerPositionTrackingSettings { MapId = "cherno", Visibility = visibility, MarkerName = invalid };
+            bridge.Queue(blocked, measured);
+            Check(bridge.GetPublication().Visibility == "private" && bridge.GetLatestPosition()?.Visibility == "private",
+                "Shared position without a nickname");
+        }
+        settings.MarkerName = "[DZ] Рома-42";
+        settings = System.Text.Json.JsonSerializer.Deserialize<PlayerPositionTrackingSettings>(
+            System.Text.Json.JsonSerializer.Serialize(settings))!;
+        Check(settings.MarkerName == "[DZ] Рома-42", "Nickname lost on restart");
         settings.Visibility = "public";
         bridge.UpdateSettings(settings);
         Check(bridge.GetLatestPosition() is null, "A private sample was reused after switching to public");
         bridge.Queue(settings, measured with { MeasuredAt = measured.MeasuredAt.AddSeconds(1) });
+        Check(bridge.GetLatestPosition()?.Template.Name == settings.MarkerName, "Shared marker lost the chosen nickname");
         Check(bridge.GetLatestPosition()?.Visibility == "public", "A fresh public sample is missing");
         Check(bridge.GetPending(destination.SessionId) is null, "Native publication is exposed on the browser bridge");
 
         settings.Visibility = "private";
         bridge.UpdateSettings(settings);
+        Check(bridge.GetLatestPosition()?.Template.Name == settings.MarkerName, "Private map lost the chosen nickname");
         Check(bridge.GetLatestPosition()?.Visibility == "private", "Switching to private left a public sample available");
         bridge.SetTrackingEnabled(false);
         Check(bridge.GetLatestPosition() is null, "Pausing left a measurement available");

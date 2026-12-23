@@ -9,6 +9,9 @@ namespace CrosshairMarker;
 internal sealed record EditorPreferences
 {
     public string Home { get; set; } = "overview";
+    public bool SidebarCollapsed { get; set; } = true;
+    public bool HideCompletedTasks { get; set; }
+    public bool SortMarkersByDistance { get; set; }
     public bool ExitOnClose { get; set; }
     public bool Notifications { get; set; } = true;
     public bool Sounds { get; set; }

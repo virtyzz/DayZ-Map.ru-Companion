@@ -27,8 +27,75 @@ internal sealed class HotkeyManager : NativeWindow, IDisposable
         return true;
     }
 
+    // Raw Input observes the binding without reserving it in Windows.
+    private Action? observer;
+    private Keys observedKey;
+    private HotkeyModifiers observedModifiers;
+    private bool held;
+
+    public bool ObserveKeyboard(Keys key, HotkeyModifiers modifiers, Action action)
+    {
+        if (!KeyboardDevice(0x100, Handle)) return false; // RIDEV_INPUTSINK
+        observer = action;
+        observedKey = key;
+        observedModifiers = modifiers & ~HotkeyModifiers.NoRepeat;
+        held = Down(key);
+        return true;
+    }
+
+    private static bool Down(Keys key) => GetAsyncKeyState((int)key) < 0;
+
+    private void ReadKeyboard(IntPtr handle)
+    {
+        uint size = (uint)Marshal.SizeOf<KeyboardInput>();
+        if (GetRawInputData(handle, 0x10000003, out var input, ref size, (uint)(8 + 2 * IntPtr.Size)) != size ||
+            input.Type != 1 || input.Key != (int)observedKey) return;
+        bool pressed = (input.Flags & 1) == 0;
+        if (held == pressed) return;
+        held = pressed;
+        if (!pressed) return;
+        var modifiers = HotkeyModifiers.None;
+        if (Down(Keys.ControlKey)) modifiers |= HotkeyModifiers.Control;
+        if (Down(Keys.Menu)) modifiers |= HotkeyModifiers.Alt;
+        if (Down(Keys.ShiftKey)) modifiers |= HotkeyModifiers.Shift;
+        if (Down(Keys.LWin) || Down(Keys.RWin)) modifiers |= HotkeyModifiers.Win;
+        if (modifiers == observedModifiers) observer?.Invoke();
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KeyboardInput
+    {
+        public uint Type, Size;
+        public IntPtr Device, Param;
+        public ushort MakeCode, Flags, Reserved, Key;
+        public uint Message, ExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Device
+    {
+        public ushort Page, Usage;
+        public uint Flags;
+        public IntPtr Target;
+    }
+
+    private static bool KeyboardDevice(uint flags, IntPtr target)
+    {
+        var device = new Device { Page = 1, Usage = 6, Flags = flags, Target = target };
+        return RegisterRawInputDevices(ref device, 1, (uint)Marshal.SizeOf<Device>());
+    }
+
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] private static extern bool RegisterRawInputDevices(ref Device device, uint count, uint size);
+    [DllImport("user32.dll")] private static extern uint GetRawInputData(IntPtr handle, uint command, out KeyboardInput input, ref uint size, uint header);
+
     public void UnregisterAll()
     {
+        if (observer != null)
+        {
+            KeyboardDevice(1, IntPtr.Zero);
+            observer = null;
+        }
         foreach (var id in actions.Keys.ToList())
         {
             NativeMethods.UnregisterHotKey(Handle, id);
@@ -39,6 +106,7 @@ internal sealed class HotkeyManager : NativeWindow, IDisposable
 
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == 0x00FF && observer != null) ReadKeyboard(m.LParam);
         if (m.Msg == WM_HOTKEY && actions.TryGetValue(m.WParam.ToInt32(), out var action))
         {
             action();

@@ -128,8 +128,15 @@ internal static class OverlayWindowTests
         copy.Wheel.Binding = new HotkeyBinding(System.Windows.Forms.Keys.H) { Control = false, Alt = true };
         copy.AimScale = 140;
         copy.Wheel.Diameter = 512;
+        copy.Wheel.Mode = "focus";
+        copy.Interface.SidebarCollapsed = false;
+        copy.Interface.HideCompletedTasks = true;
+        copy.Interface.SortMarkersByDistance = true;
         var restored = System.Text.Json.JsonSerializer.Deserialize<AppConfig>(System.Text.Json.JsonSerializer.Serialize(copy))!;
         restored.Normalize();
+        if (restored.Wheel.Mode != "mouse" || restored.Interface.SidebarCollapsed ||
+            !restored.Interface.HideCompletedTasks || !restored.Interface.SortMarkersByDistance ||
+            !restored.Clone().Interface.HideCompletedTasks) throw new Exception("Wheel migration or interface preferences");
         if (config.Wheel.Types[1] != "triangle" || restored.Wheel.MarkerAt(1).Id != "water" ||
             restored.Wheel.MarkerAt(0).Id != "water") throw new Exception("Name and type are not independent");
         if (config.Wheel.Colors[0] != null || restored.Wheel.Colors[0] != "#1188FF" || restored.Wheel.Binding.DisplayText != "Alt+H"
@@ -171,12 +178,12 @@ internal static class OverlayWindowTests
         owner.Show();
         owner.Activate();
         PumpUntil(() => GetActiveWindow() == owner.Handle);
-        foreach (var mode in new[] { "mouse", "scroll", "keys", "focus" })
+        foreach (var mode in new[] { "mouse", "scroll", "keys" })
         {
             wheel.Configure(new() { Mode = mode });
             wheel.Preview(owner.Handle);
             System.Windows.Forms.Application.DoEvents();
-            if (!IsWindowVisible(wheel.Handle) || GetActiveWindow() != (mode == "focus" ? wheel.Handle : owner.Handle))
+            if (!IsWindowVisible(wheel.Handle) || GetActiveWindow() != owner.Handle)
                 throw new Exception($"Preview focus failed: {mode}, visible={wheel.Visible}, foreground={GetForegroundWindow()}, active={GetActiveWindow()}");
             if (mode == "keys")
             {

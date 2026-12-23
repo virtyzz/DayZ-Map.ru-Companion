@@ -42,6 +42,13 @@ internal sealed class TrayController : IDisposable
         };
     }
 
+    public void NotifyNicknameRequired()
+    {
+        notifyIcon.ShowBalloonTip(8000, "Укажите игровой никнейм",
+            "Позицию видите только вы. Откройте Companion, чтобы указать ник и возобновить передачу другим игрокам.",
+            ToolTipIcon.Info);
+    }
+
     public void Dispose()
     {
         popup?.Close();

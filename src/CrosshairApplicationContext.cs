@@ -40,12 +40,13 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
     private CancellationTokenSource? updateCancellation;
     private AppConfig config;
 
-    public CrosshairApplicationContext()
+    public CrosshairApplicationContext(bool atSignIn = false)
     {
         store = new ConfigStore();
         updateService = new UpdateService();
         config = store.Load();
-        StartupManager.SetEnabled(config.StartWithWindows);
+        // Never mutate Run while Explorer is processing it or when settings could not be read.
+        if (!atSignIn && !store.UsedDefaults) StartupManager.SetEnabled(config.StartWithWindows);
         overlay = new OverlayForm();
         overlay.ApplyProfile(config.CurrentProfile);
         overlay.ApplySettings(config);
@@ -90,6 +91,8 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         RegisterConfiguredHotkeys();
         dayZSettingsStore = new DayZCompanionSettingsStore();
         dayZSettings = dayZSettingsStore.Load();
+        if (config.StartMinimizedToTray && dayZSettings.PlayerPositionTracking is { Enabled: true, RequestedVisibility: not null })
+            tray.NotifyNicknameRequired();
         performanceOverlay = new PerformanceOverlayForm();
         performanceOverlay.PlacementChanged += placement =>
         {
@@ -652,9 +655,10 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
         editor.ExitRequested += ExitApplication;
         editor.FormClosing += (_, e) =>
         {
-            if (exitInProgress || !config.Interface.ExitOnClose || e.CloseReason != CloseReason.UserClosing) return;
+            if (exitInProgress || e.CloseReason != CloseReason.UserClosing) return;
             e.Cancel = true;
-            editor.BeginInvoke(new Action(ExitApplication));
+            if (config.Interface.ExitOnClose) editor.BeginInvoke(new Action(ExitApplication));
+            else editor.Hide();
         };
         editor.UpdateRequested += async () => await InstallUpdateAsync();
         editor.UpdateCancelRequested += () => { if (updateService.Progress.CanCancel) updateCancellation?.Cancel(); };
@@ -754,7 +758,7 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
             dayZSettings.MapOverlay.Enabled = !dayZSettings.MapOverlay.Enabled;
             dayZSettingsStore.Save(dayZSettings);
             ApplyMeasurementSettings();
-            if (editor is null) OpenEditor(config.Interface.Home, hidden: true);
+            if (editor is null or { IsDisposed: true }) OpenEditor(config.Interface.Home, hidden: true);
             else editor.ApplyDayZState(dayZSettings, dayZCompanion.GetStatus(performanceMonitor.Snapshot.Server));
         }, signatures);
         RegisterHotkey(nameof(HotkeyBindings.ToggleBattlePassOverlay), config.Hotkeys.ToggleBattlePassOverlay, ToggleBattlePassOverlay, signatures);
@@ -782,7 +786,10 @@ internal sealed class CrosshairApplicationContext : ApplicationContext
             config.HotkeyRegistrationErrors[name] = "Занята другой горячей клавишей Companion.";
             return;
         }
-        if (!hotkeys.Register(key, binding.ToModifiers(), action))
+        var registered = name == nameof(HotkeyBindings.ToggleMapOverlay)
+            ? hotkeys.ObserveKeyboard(key, binding.ToModifiers(), action)
+            : hotkeys.Register(key, binding.ToModifiers(), action);
+        if (!registered)
         {
             config.HotkeyRegistrationErrors[name] = "Недоступна: занята Windows или другим приложением.";
         }

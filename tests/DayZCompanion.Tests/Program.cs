@@ -33,6 +33,7 @@ if (args.Length == 2 && args[0] == "--preview-performance")
 
 var tests = new (string Name, Action Run)[]
 {
+    ("Windows startup registration and settings recovery", StartupTests.Run),
     ("OCR screenshot coordinates", OverlayWindowTests.OcrCoordinates),
     ("OCR screenshot under map overlay", OverlayWindowTests.OcrUnderMap),
     ("GPS optimization buffers and noise", GpsOptimizationTests.Buffers),
@@ -45,7 +46,7 @@ var tests = new (string Name, Action Run)[]
     ("Radial wheel selection and persistence", OverlayWindowTests.WheelSettings),
     ("Radial wheel cloud delivery", WheelDeliveryTests.Run),
     ("GPS LBmaster clipboard and precise wheel marker", WheelDeliveryTests.ClipboardPosition),
-    ("Radial wheel four preview windows", OverlayWindowTests.WheelPreview),
+    ("Radial wheel three preview modes", OverlayWindowTests.WheelPreview),
     ("Editor renders all tabs with and without a connected map", EditorRenderingTests.AllTabsRender),
     ("Editor maximization fits the monitor working area", EditorRenderingTests.MaximizedWindowFitsWorkingArea),
     ("Window capture region follows movement, resize and legacy migration", WindowCaptureTests.RegionGeometryAndMigration),

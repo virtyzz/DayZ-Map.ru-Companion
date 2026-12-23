@@ -82,7 +82,7 @@ internal static class WheelRenderer
         Label(selected < 0 ? settings.Mode switch
         {
             "keys" => "Цифры 1–8", "scroll" => "Прокрутите колесо",
-            "focus" => "Наведите курсор", _ => "Сдвиньте мышь"
+            _ => "Сдвиньте мышь"
         } : settings.Labels[selected], text, Brushes.White, 220, destination == null ? 220 : 189, 154, 40);
         if (destination != null)
         {
